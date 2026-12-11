@@ -1,6 +1,7 @@
 """Tests for SVG visualizations in the HTML report."""
 
 import os
+import re
 import tempfile
 
 import torch
@@ -538,3 +539,174 @@ class TestSvgNeuronActivationHistogram:
         svg = _svg_neuron_activation_histogram(findings, width=500, height=150)
         _valid_svg(svg)
         assert 'width="500"' in svg
+
+
+# ---------------------------------------------------------------------------
+# Non-finite (NaN/Inf) and degenerate inputs: no crash, no nan/inf tokens
+# in numeric SVG attributes or inline style widths. (nan/inf may still
+# appear as text labels/title content, which render fine.)
+# ---------------------------------------------------------------------------
+
+_NAN = float("nan")
+_INF = float("inf")
+_BAD_ATTR_RE = re.compile(
+    r'(?:width|x|y|height|opacity|cx|cy|x1|x2|y1|y2)="[^"]*(?:nan|inf)',
+    re.IGNORECASE,
+)
+_BAD_STYLE_RE = re.compile(r'style="width:[^"]*(?:nan|inf)', re.IGNORECASE)
+
+
+def _assert_no_nonfinite_attrs(markup):
+    assert not _BAD_ATTR_RE.search(markup), _BAD_ATTR_RE.findall(markup)[:3]
+    assert not _BAD_STYLE_RE.search(markup), _BAD_STYLE_RE.findall(markup)[:3]
+
+
+class TestNonFiniteHistogram:
+
+    def test_mixed_nan_inf_do_not_raise(self):
+        for vals in ([0.0, 1.0, _NAN], [_NAN, 1.0, 2.0], [0.0, 1.0, _INF],
+                     [0.0, 1.0, -_INF], [_INF, 0.0, _NAN, 1.0]):
+            svg = _svg_histogram(vals)
+            _valid_svg(svg)
+            _assert_no_nonfinite_attrs(svg)
+
+    def test_all_nonfinite_returns_empty(self):
+        assert _svg_histogram([_NAN, _NAN]) == ""
+        assert _svg_histogram([_INF, _INF]) == ""
+        assert _svg_histogram([_NAN]) == ""
+
+    def test_nonfinite_excluded_but_finite_binned(self):
+        # Finite values still histogrammed despite surrounding NaN/Inf.
+        svg = _svg_histogram([0.0, 1.0, _NAN, _INF])
+        _valid_svg(svg)
+        assert "rect" in svg
+
+    def test_neuron_histogram_with_nan_pct(self):
+        findings = [
+            Finding("dead_neurons", "ERROR", "l.0", {"pct": _NAN}),
+            Finding("dead_neurons", "WARN", "l.1", {"pct": 10.0}),
+        ]
+        svg = _svg_neuron_activation_histogram(findings)
+        _valid_svg(svg)
+        _assert_no_nonfinite_attrs(svg)
+
+
+class TestNonFiniteNormBars:
+
+    def test_nan_inf_do_not_poison_attrs(self):
+        for data in ([("a.norm.weight", _NAN), ("b.norm.weight", 1.0)],
+                     [("a.norm.weight", 1.0), ("b.norm.weight", _NAN)],
+                     [("a.norm.weight", _INF), ("b.norm.weight", 1.0)],
+                     [("a.norm.weight", -_INF)],
+                     [("a.norm.weight", _NAN)]):
+            svg = _svg_norm_bars(data)
+            _valid_svg(svg)
+            _assert_no_nonfinite_attrs(svg)
+
+    def test_finite_bar_unaffected_by_nan_sibling(self):
+        svg = _svg_norm_bars([("a.norm.weight", _NAN), ("b.norm.weight", 1.0)])
+        # Finite 1.0 bar keeps full reference-scaled width (90.0 at w=400);
+        # non-finite row renders zero-width rather than width="nan".
+        assert 'width="90.0"' in svg
+        assert 'width="0.0"' in svg
+
+
+class TestNonFiniteGaugeAndScores:
+
+    def test_gauge_nan_is_zero_not_100(self):
+        svg = _svg_gauge(_NAN)
+        _valid_svg(svg)
+        _assert_no_nonfinite_attrs(svg)
+        assert ">0</text>" in svg
+
+    def test_gauge_infinities_clamp(self):
+        assert ">100</text>" in _svg_gauge(_INF)
+        assert ">0</text>" in _svg_gauge(-_INF)
+
+    def test_before_after_inf_nan(self):
+        for before, after in (({"w": _INF}, {"w": 50}),
+                              ({"w": _NAN}, {"w": _INF}),
+                              ({"w": -_INF}, {"w": _INF})):
+            svg = _svg_before_after_bars(before, after)
+            _valid_svg(svg)
+            _assert_no_nonfinite_attrs(svg)
+
+    def test_dead_grid_nonfinite_pct_attrs_finite(self):
+        for pct in (_NAN, _INF, -_INF):
+            svg = _svg_dead_neuron_grid([("l0", pct), ("l1", 10.0)])
+            _valid_svg(svg)
+            _assert_no_nonfinite_attrs(svg)
+
+
+class TestReportNonFiniteCheckpoint:
+
+    def _adversarial_sd(self):
+        return {
+            "model.layers.0.input_layernorm.weight":
+                torch.tensor([1.0, _NAN, _INF]),
+            "model.layers.0.mlp.gate_proj.weight":
+                torch.tensor([[_NAN, 0.0], [_INF, 1.0]]),
+            "model.layers.0.self_attn.q_proj.weight":
+                torch.tensor([0.0, _NAN, 1.0]),
+            "empty_norm.layernorm.weight": torch.empty(0),
+            "const.weight": torch.full((8,), 2.5),
+        }
+
+    def test_report_from_nan_inf_checkpoint(self):
+        findings = [
+            Finding("dead_neurons", "ERROR",
+                    "model.layers.0.mlp.gate_proj.weight",
+                    {"dim": "rows", "pct": _NAN, "count": 1}),
+            Finding("dead_neurons", "WARN",
+                    "model.layers.0.self_attn.q_proj.weight",
+                    {"dim": "rows", "pct": _INF}),
+            Finding("norm_drift", "WARN",
+                    "model.layers.0.input_layernorm.weight",
+                    {"mean": _INF}),
+        ]
+        hs = HealthScore(
+            overall=_NAN,
+            categories={"weights": _NAN, "stability": _INF, "neurons": 50},
+            grade="D",
+        )
+        meta = ModelMeta(source="nan_ckpt", num_params=10, num_tensors=5,
+                         hidden_size=3, num_layers=1)
+        for kwargs in ({}, {"interactive": True}, {"debug": True}):
+            with tempfile.NamedTemporaryFile(
+                    suffix=".html", delete=False) as f:
+                path = f.name
+            try:
+                generate_report(self._adversarial_sd(), findings, [],
+                                hs, meta, path, **kwargs)
+                with open(path, encoding="utf-8") as f:
+                    html = f.read()
+                assert "<!DOCTYPE html>" in html
+                assert "</html>" in html
+                _assert_no_nonfinite_attrs(html)
+                # NaN overall/category scores must not render as 100/nan%.
+                assert 'style="width:0%;background:#f44336"' in html
+                assert 'style="width:100%;background:#4caf50"' in html
+            finally:
+                os.unlink(path)
+
+    def test_report_zero_constant_empty_tensors(self):
+        sd = {
+            "a.layernorm.weight": torch.zeros(4),
+            "b.weight": torch.empty(0),
+            "c.weight": torch.full((4,), 3.0),
+            "d.weight": torch.zeros(2, 2),
+        }
+        hs = HealthScore(overall=0, categories={"weights": 0}, grade="F")
+        meta = ModelMeta(source="ok", num_params=0, num_tensors=4,
+                         hidden_size=0, num_layers=0)
+        with tempfile.NamedTemporaryFile(suffix=".html", delete=False) as f:
+            path = f.name
+        try:
+            generate_report(sd, [], [], hs, meta, path, debug=True)
+            with open(path, encoding="utf-8") as f:
+                html = f.read()
+            assert "<!DOCTYPE html>" in html
+            assert "constant" in html
+            _assert_no_nonfinite_attrs(html)
+        finally:
+            os.unlink(path)

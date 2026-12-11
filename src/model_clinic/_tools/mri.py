@@ -10,10 +10,15 @@ Usage:
 
 import argparse
 import json
+import math
 import sys
 
 from model_clinic._loader import load_state_dict
 from model_clinic._mri import model_mri, mri_summary, LayerMRI
+
+
+def _round_or_none(value):
+    return round(value, 4) if isinstance(value, (int, float)) and math.isfinite(value) else None
 
 
 def _status_label(layer: LayerMRI) -> str:
@@ -35,15 +40,16 @@ def _layer_to_dict(layer: LayerMRI) -> dict:
         "name": layer.name,
         "shape": list(layer.shape),
         "dtype": layer.dtype,
-        "effective_rank": round(layer.effective_rank, 4),
+        "svd_failed": bool(getattr(layer, "svd_failed", False)),
+        "effective_rank": _round_or_none(layer.effective_rank),
         "numerical_rank": layer.numerical_rank,
-        "rank_utilization": round(layer.rank_utilization, 4),
-        "top_sv_ratio": round(layer.top_sv_ratio, 4) if layer.top_sv_ratio != float("inf") else None,
-        "entropy": round(layer.entropy, 4),
-        "stable_rank": round(layer.stable_rank, 4),
-        "kurtosis": round(layer.kurtosis, 4),
-        "skewness": round(layer.skewness, 4),
-        "sparsity": round(layer.sparsity, 4),
+        "rank_utilization": _round_or_none(layer.rank_utilization),
+        "top_sv_ratio": _round_or_none(layer.top_sv_ratio),
+        "entropy": _round_or_none(layer.entropy),
+        "stable_rank": _round_or_none(layer.stable_rank),
+        "kurtosis": _round_or_none(layer.kurtosis),
+        "skewness": _round_or_none(layer.skewness),
+        "sparsity": _round_or_none(layer.sparsity),
         "is_low_rank": layer.is_low_rank,
         "is_degenerate": layer.is_degenerate,
         "is_heavy_tailed": layer.is_heavy_tailed,
@@ -94,7 +100,7 @@ def main():
             "summary": summary,
             "layers": [_layer_to_dict(r) for r in results],
         }
-        print(json.dumps(output, indent=2))
+        print(json.dumps(output, indent=2, allow_nan=False))
         return
 
     # Determine which layers to show

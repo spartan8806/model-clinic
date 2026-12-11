@@ -110,6 +110,37 @@ class ActivationReport:
     repairs_applied: List[str] = field(default_factory=list)
     strategy_used: Optional[str] = None
 
+    @classmethod
+    def from_stats(cls, stats, repairs_applied=None, strategy_used=None):
+        """Build a report from audit stats, deriving destructive layers."""
+        return cls(
+            all_stats=dict(stats),
+            destructive_layers=find_destructive_layers(stats),
+            repairs_applied=list(repairs_applied or []),
+            strategy_used=strategy_used,
+        )
+
+    def to_dict(self) -> dict:
+        """JSON-serializable form (the shape ``activation-audit --json`` prints)."""
+        return {
+            "layers": {
+                name: {
+                    "input_rank": round(s.input_rank, 4),
+                    "output_rank": round(s.output_rank, 4),
+                    "rank_change": round(s.rank_change, 4),
+                    "input_entropy": round(s.input_entropy, 4),
+                    "output_entropy": round(s.output_entropy, 4),
+                    "entropy_change": round(s.entropy_change, 4),
+                    "cosine_similarity": round(s.cosine_similarity, 4),
+                    "norm_ratio": round(s.norm_ratio, 4),
+                }
+                for name, s in self.all_stats.items()
+            },
+            "destructive": list(self.destructive_layers),
+            "repairs_applied": list(self.repairs_applied),
+            "strategy_used": self.strategy_used,
+        }
+
 
 # ---------------------------------------------------------------------------
 # Audit

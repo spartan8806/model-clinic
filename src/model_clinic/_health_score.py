@@ -1,5 +1,6 @@
 """Health score computation — a 0-100 score from diagnostic findings."""
 
+import math
 import sys
 
 from model_clinic._types import Finding, HealthScore
@@ -49,14 +50,28 @@ BASE_WEIGHTS = {
 
 # ── Core logic ───────────────────────────────────────────────────────────
 
+def _clamp_score(value) -> int:
+    """Coerce a score to an int in [0, 100]; invalid/non-finite -> 0 (fail-safe)."""
+    try:
+        v = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if not math.isfinite(v):
+        return 0
+    return max(0, min(100, round(v)))
+
+
 def _categorize(condition: str) -> str:
+    if not isinstance(condition, str):
+        condition = str(condition)
     for cat, conditions in CATEGORY_MAP.items():
         if condition in conditions:
             return cat
     return "weights"  # uncategorized conditions default to weights
 
 
-def _grade(score: int) -> str:
+def _grade(score) -> str:
+    score = _clamp_score(score)
     if score >= 90:
         return "A"
     if score >= 80:
@@ -71,8 +86,10 @@ def _grade(score: int) -> str:
 def _summary(grade: str, categories: dict) -> str:
     if grade == "A":
         return "Model is healthy — no significant issues detected."
-    worst = min(categories, key=lambda k: categories[k])
-    return f"Grade {grade} — worst category: {worst} ({categories[worst]}/100)."
+    if not categories:
+        return f"Grade {grade}."
+    worst = min(categories, key=lambda k: _clamp_score(categories[k]))
+    return f"Grade {grade} — worst category: {worst} ({_clamp_score(categories[worst])}/100)."
 
 
 def compute_health_score(findings: list) -> HealthScore:
@@ -91,11 +108,18 @@ def compute_health_score(findings: list) -> HealthScore:
     applied = {}
 
     for f in findings:
-        cat = _categorize(f.condition)
-        base_penalty = SEVERITY_PENALTY.get(f.severity, 0)
-        cap = CONDITION_CAPS.get(f.severity, 0)
+        # Normalize severity; unknown/invalid severities (NaN, Inf, non-str,
+        # unhashable, or unrecognized strings) carry no penalty and must not
+        # trip runtime-category weighting as a side effect.
+        severity = f.severity.strip().upper() if isinstance(f.severity, str) else None
+        if severity not in SEVERITY_PENALTY:
+            continue
+        condition = f.condition if isinstance(f.condition, str) else str(f.condition)
+        cat = _categorize(condition)
+        base_penalty = SEVERITY_PENALTY[severity]
+        cap = CONDITION_CAPS[severity]
 
-        key = (cat, f.condition)
+        key = (cat, condition)
         already_applied = applied.get(key, 0.0)
         remaining_cap = max(0.0, cap - already_applied)
         penalty = min(base_penalty, remaining_cap)
@@ -119,7 +143,7 @@ def compute_health_score(findings: list) -> HealthScore:
             else:
                 weights[cat] = BASE_WEIGHTS[cat] / static_total
 
-    overall = round(sum(cat_scores[cat] * weights[cat] for cat in cat_scores))
+    overall = _clamp_score(round(sum(cat_scores[cat] * weights[cat] for cat in cat_scores)))
     g = _grade(overall)
 
     return HealthScore(
@@ -144,7 +168,13 @@ _BOLD = "\033[1m"
 _DIM = "\033[2m"
 
 
-def _bar(score: int, width: int = 20) -> str:
+def _bar(score, width: int = 20) -> str:
+    score = _clamp_score(score)
+    try:
+        width = int(width)
+    except (TypeError, ValueError, OverflowError):
+        width = 20
+    width = max(0, width)
     filled = round(score / 100 * width)
     empty = width - filled
     if score >= 80:
@@ -158,18 +188,21 @@ def _bar(score: int, width: int = 20) -> str:
 
 def print_health_score(score: HealthScore, file=None):
     out = file or sys.stdout
-    color = _GRADE_COLORS.get(score.grade, "")
+    grade = score.grade if isinstance(score.grade, str) and score.grade in _GRADE_COLORS else "F"
+    color = _GRADE_COLORS.get(grade, "")
+    overall = _clamp_score(score.overall)
+    categories = score.categories if isinstance(score.categories, dict) else {}
 
     print(f"\n{_BOLD}Model Health Score{_RESET}", file=out)
     print(f"{'─' * 45}", file=out)
-    print(f"  Overall: {color}{_BOLD}{score.overall}/100  {score.grade}{_RESET}", file=out)
+    print(f"  Overall: {color}{_BOLD}{overall}/100  {grade}{_RESET}", file=out)
     print(file=out)
 
     order = ["weights", "stability", "output", "activations"]
     for cat in order:
-        val = score.categories.get(cat, 100)
+        val = _clamp_score(categories.get(cat, 100))
         label = f"  {cat:<14s}"
-        print(f"{label} {_bar(int(val))} {int(val):>3d}/100", file=out)
+        print(f"{label} {_bar(val)} {val:>3d}/100", file=out)
 
     print(file=out)
     print(f"  {_DIM}{score.summary}{_RESET}", file=out)

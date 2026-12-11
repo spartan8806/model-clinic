@@ -42,6 +42,7 @@ Thumbs.db
 
 # Generated reports & scripts (session artifacts)
 *.html
+!/src/model_clinic/_tools/graph_ui/*.html
 gen_*.py
 load_safetensors_safe.py
 validate_vs_weightwatcher.py

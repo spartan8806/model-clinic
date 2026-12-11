@@ -85,13 +85,21 @@ def make_collapsed_model(hidden=256, layers=4):
     return sd
 
 
-def make_heavy_tails_model(hidden=256, layers=4, kurtosis_target=100):
-    """Create a model with heavy-tailed weight distributions."""
+def make_heavy_tails_model(hidden=256, layers=4, kurtosis_target=3000):
+    """Create a model with heavy-tailed weight distributions.
+
+    Outlier fraction is derived from ``kurtosis_target``: for a small
+    fraction ``p`` of dominant Gaussian outliers the kurtosis approaches
+    ``3 / p``, so ``p = 3 / kurtosis_target``. The default targets ~3000,
+    well above the detector threshold (300). The previous fixed 1% density
+    asymptoted at kurtosis ~300 -- right on the threshold -- so the preset
+    only fired intermittently.
+    """
     sd = make_healthy_mlp(hidden, layers)
     for i in range(layers):
         w = sd[f"layers.{i}.linear.weight"]
         # Add extreme outliers
-        n_outliers = max(1, w.numel() // 100)
+        n_outliers = max(1, int(w.numel() * 3.0 / kurtosis_target))
         flat = w.flatten()
         outlier_idx = torch.randperm(flat.numel())[:n_outliers]
         flat[outlier_idx] = torch.randn(n_outliers) * 150
@@ -162,8 +170,10 @@ def make_everything_broken(hidden=256, layers=6):
     template = sd["lm_head.weight"][0].clone()
     sd["lm_head.weight"][:600] = template
 
-    # All-zero corruption
-    sd["layers.3.linear.bias"] = torch.zeros(hidden)
+    # All-zero corruption (weight matrix: biases are already zero-initialized
+    # here and are excluded from the corruption/dead-neuron detectors, so
+    # zeroing a bias would be a no-op)
+    sd["layers.3.linear.weight"] = torch.zeros(hidden, hidden)
 
     return sd
 

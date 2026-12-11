@@ -5,7 +5,9 @@ Usage:
 """
 
 import argparse
+import keyword
 import os
+import shutil
 import sys
 
 
@@ -194,29 +196,66 @@ def main():
     )
     args = parser.parse_args()
 
-    name = args.name.replace("-", "_")
+    name = _validated_name(args.name)
+    if name is None:
+        print(
+            f"Error: invalid plugin name '{args.name}'. "
+            "Plugin names must be valid Python identifiers (letters, digits "
+            "and underscores, not starting with a digit), must not be a "
+            "Python keyword, and must not be 'model_clinic'.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
     plugin_dir = os.path.join(args.output_dir, name)
 
-    if os.path.exists(plugin_dir):
+    # lexists (not exists) so a broken symlink at the target also blocks us
+    # instead of failing later with a traceback.
+    if os.path.lexists(plugin_dir):
         print(f"Error: directory '{plugin_dir}' already exists.", file=sys.stderr)
         sys.exit(1)
 
-    # Create directory structure
     src_dir = os.path.join(plugin_dir, "src", name)
     tests_dir = os.path.join(plugin_dir, "tests")
-    os.makedirs(src_dir, exist_ok=True)
-    os.makedirs(tests_dir, exist_ok=True)
 
-    _write(os.path.join(plugin_dir, "pyproject.toml"),
-           _PYPROJECT_TEMPLATE.format(name=name))
-    _write(os.path.join(src_dir, "__init__.py"),
-           _INIT_TEMPLATE.format(name=name))
-    _write(os.path.join(src_dir, "clinic_plugin.py"),
-           _PLUGIN_TEMPLATE.format(name=name))
-    _write(os.path.join(tests_dir, "test_plugin.py"),
-           _TEST_TEMPLATE.format(name=name))
-    _write(os.path.join(plugin_dir, "README.md"),
-           _README_TEMPLATE.format(name=name))
+    # Render every file before touching the filesystem, so a template error
+    # cannot leave a half-created package behind.
+    try:
+        files = [
+            (os.path.join(plugin_dir, "pyproject.toml"),
+             _PYPROJECT_TEMPLATE.format(name=name)),
+            (os.path.join(src_dir, "__init__.py"),
+             _INIT_TEMPLATE.format(name=name)),
+            (os.path.join(src_dir, "clinic_plugin.py"),
+             _PLUGIN_TEMPLATE.format(name=name)),
+            (os.path.join(tests_dir, "test_plugin.py"),
+             _TEST_TEMPLATE.format(name=name)),
+            (os.path.join(plugin_dir, "README.md"),
+             _README_TEMPLATE.format(name=name)),
+        ]
+    except (KeyError, IndexError, ValueError) as e:
+        print(f"Error: failed to render plugin scaffold: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    created = False
+    try:
+        # No exist_ok: if the directory appeared since the check above,
+        # fail instead of writing into someone else's directory.
+        os.makedirs(plugin_dir)
+        created = True
+        os.makedirs(src_dir)
+        os.makedirs(tests_dir)
+        for path, content in files:
+            _write(path, content)
+    except OSError as e:
+        # Remove only the tree we just created; never touch pre-existing files.
+        if created:
+            shutil.rmtree(plugin_dir, ignore_errors=True)
+        print(
+            f"Error: failed to create plugin package '{plugin_dir}': {e}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
     print(f"Created plugin package: {plugin_dir}/")
     print(f"  src/{name}/clinic_plugin.py  -- add your detectors here")
@@ -229,8 +268,30 @@ def main():
     print(f"  model-clinic plugins          # verify detection")
 
 
+def _validated_name(raw):
+    """Normalize '-' to '_' and validate as a package name, or return None.
+
+    Rejects path separators/traversal ('../evil', 'a/b'), dots ('a.b'),
+    leading digits ('123bad'), spaces, Python keywords ('class'), and
+    names that would shadow model-clinic itself.
+    """
+    if not isinstance(raw, str):
+        return None
+    name = raw.replace("-", "_")
+    if (
+        not name
+        or name == "_"
+        or not name.isidentifier()
+        or keyword.iskeyword(name)
+        or name == "model_clinic"
+    ):
+        return None
+    return name
+
+
 def _write(path, content):
-    with open(path, "w", encoding="utf-8") as f:
+    """Write content to path, refusing to overwrite an existing file ('x' mode)."""
+    with open(path, "x", encoding="utf-8") as f:
         f.write(content)
 
 

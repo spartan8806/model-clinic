@@ -289,8 +289,12 @@ model-clinic's CLI already uses sequential loading internally for safetensors.
   fix requires human judgment or model-specific knowledge
 - Advisory conditions: `attention_imbalance`, `dtype_mismatch`, `weight_corruption`,
   `head_redundancy`, `positional_encoding_issues`, `token_collapse`,
-  `gradient_noise`, `representation_drift`, `moe_router_collapse`,
+  `representation_drift`, `moe_router_collapse`,
   `generation_collapse`, `low_coherence`
+- `gradient_noise` is treatable above the spectral threshold (condition
+  number > 10K gets a `spectral_denoise` prescription); below it the
+  prescriber falls back to advisory, which is where the "not fixable"
+  message for it comes from
 
 **Solution**:
 

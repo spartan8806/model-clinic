@@ -63,6 +63,7 @@ class TreatmentManifest:
             "target": target,
             "risk": rx.risk,
             "success": result.success,
+            "changed": result.changed,
             "description": result.description,
             "checksum_before": checksum_before,
             "checksum_after": checksum_after,

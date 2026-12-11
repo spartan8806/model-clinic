@@ -131,6 +131,39 @@ def test_print_health_only():
 
 # ── integration: treat raises health on a broken model, statically ────────
 
+def test_auto_detected_hf_evaluates_repaired_weights_and_rolls_back(tmp_path, monkeypatch):
+    from argparse import ArgumentParser
+    from types import SimpleNamespace
+
+    model_dir = tmp_path / "local-hf"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text("{}")
+    original = {"final_norm.weight": torch.full((32,), 15.)}
+    observed = []
+
+    def evaluate(model, *_):
+        weight = model.weights["final_norm.weight"].mean().item()
+        observed.append(weight)
+        return int(weight == 15.), 1, []
+
+    def load_model(*args, **kwargs):
+        weights = {k: v.clone() for k, v in original.items()}
+        return SimpleNamespace(weights=weights, load_state_dict=weights.update), None, "cpu"
+
+    monkeypatch.setattr(clinic, "load_state_dict", lambda *a, **kw: (
+        {k: v.clone() for k, v in original.items()}, {"source": "huggingface"}))
+    monkeypatch.setattr(clinic, "load_model", load_model)
+    monkeypatch.setattr(clinic, "eval_coherence", evaluate)
+    monkeypatch.setattr(clinic, "eval_perplexity", lambda *a: 1.0)
+    parser = ArgumentParser()
+    clinic.build_parser(parser.add_subparsers())
+    output = tmp_path / "treated.pt"
+    args = parser.parse_args(["treat", str(model_dir), "--only", "norm_drift",
+                              "--test", "--quiet", "--save", str(output)])
+    clinic.run_treat(args)
+    assert observed == [15., 1.]
+    assert not output.exists()
+
 def test_treat_improves_health_static(capsys):
     sd = make_everything_broken()
     tmp = os.path.join(tempfile.gettempdir(), "mc_val_test.pt")

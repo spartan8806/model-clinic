@@ -84,6 +84,10 @@ def _load_pt(
         if not isinstance(t, torch.Tensor):
             t = torch.tensor(t, dtype=torch.long)
         t = t.long().flatten()[:max_length]
+        if t.numel() == 0:
+            continue
+        if int(t.min()) < 0:
+            raise ValueError("Calibration token ids must be non-negative.")
         result.append(t)
     return result
 
@@ -98,11 +102,16 @@ def _load_jsonl(
         )
     texts = []
     with open(path, "r", encoding="utf-8") as f:
-        for line in f:
+        for lineno, line in enumerate(f, 1):
             line = line.strip()
             if not line:
                 continue
-            obj = json.loads(line)
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError as e:
+                raise ValueError(f"{path}:{lineno}: invalid JSON: {e}") from e
+            if not isinstance(obj, dict):
+                raise ValueError(f"{path}:{lineno}: expected a JSON object with a 'text' field.")
             text = obj.get("text", "")
             if text:
                 texts.append(text)
@@ -140,6 +149,8 @@ def _tokenize_texts(
             text, truncation=True, max_length=max_length, return_tensors="pt"
         )
         ids = encoded["input_ids"].squeeze(0)  # (seq_len,)
+        if ids.numel() == 0:
+            continue
         result.append(ids)
     return result
 

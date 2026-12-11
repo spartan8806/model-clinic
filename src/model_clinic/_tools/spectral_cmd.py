@@ -173,8 +173,8 @@ def _do_repair(state_dict, candidates, args, log):
         log(f"\nModified {n_modified}/{len(candidates)} tensors.")
 
     if args.save and n_modified > 0:
-        save_state_dict(state_dict, args.save)
-        log(f"Saved treated checkpoint to {args.save}")
+        patched = save_state_dict(state_dict, args.model, args.save, hf=args.hf)
+        log(f"Saved treated checkpoint to {args.save} ({patched} tensors patched)")
     elif args.save and n_modified == 0:
         log("No tensors needed denoising — nothing saved.")
 

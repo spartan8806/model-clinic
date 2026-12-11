@@ -166,7 +166,7 @@ build-backend = "hatchling.build"
 [project]
 name = "my_safety_checks"
 version = "1.0.0"
-dependencies = ["model-clinic>=0.3.0"]
+dependencies = ["model-clinic>=0.4.0"]
 
 [project.entry-points."model_clinic.plugins"]
 my_safety_checks = "my_safety_checks.clinic_plugin:register"

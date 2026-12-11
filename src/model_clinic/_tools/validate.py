@@ -17,6 +17,7 @@ from collections import Counter
 import torch
 
 from model_clinic._loader import load_state_dict, load_model
+from model_clinic._utils import _is_metadata_tensor
 
 
 def _format_size(nbytes):
@@ -31,14 +32,45 @@ def _format_size(nbytes):
 
 
 def _dtype_bytes(dtype):
-    """Bytes per element for a given dtype."""
-    return {
+    """Bytes per element for a given dtype (fallback when element_size fails)."""
+    table = {
         torch.float16: 2, torch.bfloat16: 2,
         torch.float32: 4, torch.float64: 8,
         torch.int8: 1, torch.uint8: 1,
         torch.int16: 2, torch.int32: 4, torch.int64: 8,
         torch.bool: 1,
-    }.get(dtype, 4)
+    }
+    for name, size in (
+        ("complex32", 4), ("complex64", 8), ("complex128", 16),
+        ("float8_e4m3fn", 1), ("float8_e5m2", 1),
+        ("float8_e4m3fnuz", 1), ("float8_e5m2fnuz", 1),
+        ("uint16", 2), ("uint32", 4), ("uint64", 8),
+    ):
+        dt = getattr(torch, name, None)
+        if dt is not None:
+            table[dt] = size
+    return table.get(dtype, 4)
+
+
+def _safe_numel(tensor):
+    try:
+        return tensor.numel()
+    except Exception:
+        return 0
+
+
+def _tensor_bytes(tensor):
+    try:
+        return tensor.element_size()
+    except Exception:
+        return _dtype_bytes(tensor.dtype)
+
+
+def _is_weight_tensor(name, tensor):
+    try:
+        return _safe_numel(tensor) > 0 and not _is_metadata_tensor(name, tensor)
+    except Exception:
+        return _safe_numel(tensor) > 0
 
 
 def _check_load(path, hf):
@@ -53,8 +85,8 @@ def _check_load(path, hf):
 
     tensors = {k: v for k, v in sd.items() if isinstance(v, torch.Tensor)}
     num_tensors = len(tensors)
-    num_params = sum(t.numel() for t in tensors.values())
-    total_bytes = sum(t.numel() * _dtype_bytes(t.dtype) for t in tensors.values())
+    num_params = sum(_safe_numel(t) for t in tensors.values())
+    total_bytes = sum(_safe_numel(t) * _tensor_bytes(t) for t in tensors.values())
 
     result["details"] = {
         "tensors": num_tensors,
@@ -62,6 +94,29 @@ def _check_load(path, hf):
         "size_bytes": total_bytes,
         "size_human": _format_size(total_bytes),
     }
+
+    # A checkpoint with no actual weights must not pass, even if the loader
+    # let it through (e.g. TensorRT metadata-only sources bypass the
+    # loader's own require_model_weights guard).
+    if (meta or {}).get("source") == "tensorrt":
+        weight_count = 0
+    else:
+        weight_count = sum(
+            1 for k, t in tensors.items() if _is_weight_tensor(k, t)
+        )
+    if num_tensors == 0:
+        reason = "no tensors found in checkpoint"
+    elif num_params == 0:
+        reason = "checkpoint contains no parameters (only empty tensors)"
+    elif weight_count == 0:
+        reason = "checkpoint contains no model weights (metadata only)"
+    else:
+        reason = None
+    if reason is not None:
+        result["status"] = "FAIL"
+        result["message"] = reason
+        return None, meta, result
+
     result["message"] = (
         f"{num_tensors} tensors, "
         f"{_format_param_count(num_params)} parameters "
@@ -85,12 +140,29 @@ def _check_integrity(sd):
     """Check for NaN/Inf in any tensor."""
     result = {"check": "integrity", "status": "PASS", "details": {}}
     bad_tensors = []
+    unchecked = []
 
-    for name, tensor in sd.items():
+    for name, tensor in (sd or {}).items():
         if not isinstance(tensor, torch.Tensor):
             continue
-        nan_count = torch.isnan(tensor).sum().item()
-        inf_count = torch.isinf(tensor).sum().item()
+        # Integer/bool (incl. quantized-int) tensors cannot hold NaN/Inf.
+        # Skipping them also avoids isnan/isinf on backends that reject
+        # those ops for non-float dtypes (e.g. quantized CPU).
+        if not (tensor.is_floating_point() or tensor.is_complex()):
+            continue
+        try:
+            target = tensor.dequantize() if tensor.is_quantized else tensor
+            with torch.no_grad():
+                # .sum().item() is also correct for 0-dim scalars: reducing
+                # a 0-dim mask yields a 0-dim tensor whose item() is the
+                # count (0 or 1).
+                nan_count = int(torch.isnan(target).sum().item())
+                inf_count = int(torch.isinf(target).sum().item())
+        except Exception:
+            # No data to inspect (meta tensors) or unsupported layout
+            # (nested tensors): never claim such a tensor is finite.
+            unchecked.append(name)
+            continue
         if nan_count > 0 or inf_count > 0:
             entry = {"name": name}
             if nan_count > 0:
@@ -99,10 +171,20 @@ def _check_integrity(sd):
                 entry["inf_count"] = inf_count
             bad_tensors.append(entry)
 
-    if bad_tensors:
+    if bad_tensors or unchecked:
         result["status"] = "FAIL"
-        result["details"]["bad_tensors"] = bad_tensors
-        result["message"] = f"{len(bad_tensors)} tensors contain NaN/Inf"
+        result["details"]["bad_tensors"] = bad_tensors + [
+            {"name": name, "issue": "could not check finiteness"}
+            for name in unchecked
+        ]
+        if unchecked:
+            result["details"]["unchecked_tensors"] = unchecked
+        parts = []
+        if bad_tensors:
+            parts.append(f"{len(bad_tensors)} tensors contain NaN/Inf")
+        if unchecked:
+            parts.append(f"{len(unchecked)} tensors could not be checked")
+        result["message"] = "; ".join(parts)
     else:
         result["message"] = "all tensors finite"
 
@@ -114,14 +196,19 @@ def _check_shapes(sd):
     result = {"check": "shapes", "status": "PASS", "details": {}}
     bad_shapes = []
 
-    for name, tensor in sd.items():
+    for name, tensor in (sd or {}).items():
         if not isinstance(tensor, torch.Tensor):
             continue
-        shape = tensor.shape
-        if tensor.numel() == 0:
-            bad_shapes.append({"name": name, "shape": list(shape), "issue": "empty tensor"})
+        try:
+            shape = list(tensor.shape)
+            numel = tensor.numel()
+        except Exception:
+            bad_shapes.append({"name": name, "shape": [], "issue": "unreadable shape"})
+            continue
+        if numel == 0:
+            bad_shapes.append({"name": name, "shape": shape, "issue": "empty tensor"})
         elif any(s == 0 for s in shape):
-            bad_shapes.append({"name": name, "shape": list(shape), "issue": "zero dimension"})
+            bad_shapes.append({"name": name, "shape": shape, "issue": "zero dimension"})
 
     if bad_shapes:
         result["status"] = "FAIL"
@@ -222,6 +309,8 @@ def _print_result(r):
         if "bad_tensors" in r.get("details", {}):
             for bt in r["details"]["bad_tensors"]:
                 parts = []
+                if bt.get("issue"):
+                    parts.append(bt["issue"])
                 if bt.get("nan_count"):
                     parts.append(f"{bt['nan_count']} NaN values")
                 if bt.get("inf_count"):

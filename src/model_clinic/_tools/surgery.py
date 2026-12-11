@@ -16,6 +16,9 @@ Usage:
 
 import argparse
 import json
+import math
+import numbers
+import operator
 import sys
 
 import torch
@@ -26,6 +29,9 @@ from model_clinic._utils import device_auto, find_param
 
 def _get_num_heads(model):
     """Get number of attention heads from model config."""
+    if model is None:
+        raise ValueError("Head-targeted surgery needs a loaded HF model (config.num_attention_heads); "
+                         "pass hf=True / --hf")
     config = model.config
     if hasattr(config, "num_attention_heads"):
         return config.num_attention_heads
@@ -34,6 +40,75 @@ def _get_num_heads(model):
     if hasattr(config, "num_heads"):
         return config.num_heads
     raise ValueError("Cannot detect num_attention_heads from model config")
+
+
+def _finite_number(name, value):
+    """Return ``value`` as a float, rejecting bools, non-numbers, NaN and inf.
+
+    Surgery parameters land directly in model weights: an inf/NaN factor or
+    bound would silently poison every touched value, so reject them here,
+    before anything is mutated.
+    """
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return result
+
+
+def _require_floating(param, op_name):
+    """Reject non-floating targets: in-place float ops on int tensors either
+    raise an opaque RuntimeError or (fill_) silently truncate the value."""
+    if not isinstance(param, torch.Tensor) or not param.is_floating_point():
+        dtype = getattr(param, "dtype", type(param).__name__)
+        raise ValueError(f"{op_name} needs a floating point parameter, got dtype {dtype}")
+
+
+def _validate_index(name, index, size):
+    """Validate a neuron/head index. Negative indices are rejected rather
+    than silently wrapping to the end (plain Python indexing), and
+    out-of-range indices raise ValueError instead of IndexError."""
+    if isinstance(index, bool):
+        raise ValueError(f"{name} index must be an integer, got {index!r}")
+    try:
+        idx = operator.index(index)
+    except TypeError:
+        raise ValueError(f"{name} index must be an integer, got {index!r}") from None
+    if idx < 0 or idx >= size:
+        raise ValueError(
+            f"{name} index {idx} out of range for size {size}: "
+            "negative indices are not accepted")
+    return idx
+
+
+def _validate_target(neuron, head):
+    if neuron is not None and head is not None:
+        raise ValueError("specify only one of neuron or head, not both")
+
+
+def _head_slice(model, param, head):
+    """Return the (start, end) row slice for ``head``, fully validated."""
+    num_heads = _get_num_heads(model)
+    if isinstance(num_heads, bool):
+        raise ValueError(f"num_attention_heads must be a positive integer, got {num_heads!r}")
+    try:
+        num_heads = operator.index(num_heads)
+    except TypeError:
+        raise ValueError(
+            f"num_attention_heads must be a positive integer, got {num_heads!r}") from None
+    if num_heads <= 0:
+        raise ValueError(f"num_attention_heads must be positive, got {num_heads}")
+    total = param.shape[0]
+    if total % num_heads:
+        raise ValueError(
+            f"cannot split {total} rows into {num_heads} heads evenly; "
+            "head-targeted surgery needs shape[0] divisible by num_attention_heads")
+    head_dim = total // num_heads
+    if head_dim == 0:
+        raise ValueError("head-targeted surgery needs a non-empty first dimension")
+    head = _validate_index("head", head, num_heads)
+    return head * head_dim, (head + 1) * head_dim, head
 
 
 def generate_test(model, tokenizer, device, prompt, max_tokens=80):
@@ -49,26 +124,68 @@ def generate_test(model, tokenizer, device, prompt, max_tokens=80):
     return resp
 
 
+def op_noise(param, scale=0.1, seed=None):
+    """Add Gaussian noise scaled to the parameter's own std (calibrated noise).
+
+    With ``seed`` set the noise is reproducible. No-op scale 0 still draws
+    nothing. Floating point params only.
+    """
+    _require_floating(param, "noise")
+    scale = _finite_number("scale", scale)
+    if scale < 0:
+        raise ValueError(f"noise scale must not be negative, got {scale}")
+    if seed is not None:
+        if isinstance(seed, bool):
+            raise ValueError(f"seed must be an integer, got {seed!r}")
+        try:
+            seed = operator.index(seed)
+        except TypeError:
+            raise ValueError(f"seed must be an integer, got {seed!r}") from None
+    with torch.no_grad():
+        base = param.float().std().item() if param.numel() > 1 else 0.0
+        if not base or base != base:  # zero or NaN std: fall back to unit scale
+            base = 1.0
+        generator = None
+        if seed is not None:
+            generator = torch.Generator(device=param.device)
+            generator.manual_seed(int(seed))
+        noise = torch.randn(param.shape, generator=generator, device=param.device, dtype=torch.float32)
+        old_norm = param.float().norm().item()
+        param.add_((noise * (scale * base)).to(param.dtype))
+        new_norm = param.float().norm().item()
+        return (f"Added noise (scale={scale} x param std {base:.6f}"
+                + (f", seed={seed}" if seed is not None else "")
+                + f"): norm {old_norm:.4f} -> {new_norm:.4f}")
+
+
 def op_scale(model, param, neuron=None, head=None, factor=0.1):
     """Scale a neuron or entire param."""
+    factor = _finite_number("factor", factor)
+    _require_floating(param, "scale")
+    _validate_target(neuron, head)
     with torch.no_grad():
         if neuron is not None:
+            if param.dim() == 0:
+                raise ValueError(
+                    "neuron-targeted scale needs a parameter with at least 1 dimension, "
+                    "got a scalar")
+            neuron = _validate_index("neuron", neuron, param.shape[0])
             if param.dim() >= 2:
                 old_val = param[neuron].norm().item()
                 param[neuron] *= factor
                 new_val = param[neuron].norm().item()
                 return f"Scaled neuron {neuron}: norm {old_val:.4f} -> {new_val:.4f}"
-            elif param.dim() == 1:
+            else:
                 old_val = param[neuron].item()
                 param[neuron] *= factor
                 new_val = param[neuron].item()
                 return f"Scaled neuron {neuron}: {old_val:.6f} -> {new_val:.6f}"
-        elif head is not None and param.dim() >= 2:
-            num_heads = _get_num_heads(model)
-            total = param.shape[0]
-            head_dim = total // num_heads
-            start = head * head_dim
-            end = start + head_dim
+        elif head is not None:
+            if param.dim() < 2:
+                raise ValueError(
+                    f"head-targeted scale needs a parameter with at least 2 dimensions, "
+                    f"got shape {list(param.shape)}")
+            start, end, head = _head_slice(model, param, head)
             old_val = param[start:end].norm().item()
             param[start:end] *= factor
             new_val = param[start:end].norm().item()
@@ -82,21 +199,27 @@ def op_scale(model, param, neuron=None, head=None, factor=0.1):
 
 def op_zero(model, param, neuron=None, head=None):
     """Zero out a neuron, head, or entire param."""
+    _validate_target(neuron, head)
     with torch.no_grad():
         if neuron is not None:
+            if param.dim() == 0:
+                raise ValueError(
+                    "neuron-targeted zero needs a parameter with at least 1 dimension, "
+                    "got a scalar")
+            neuron = _validate_index("neuron", neuron, param.shape[0])
             if param.dim() >= 2:
                 param[neuron].zero_()
                 return f"Zeroed neuron {neuron} (row in {list(param.shape)})"
-            elif param.dim() == 1:
+            else:
                 old = param[neuron].item()
                 param[neuron] = 0
                 return f"Zeroed neuron {neuron}: {old:.6f} -> 0"
-        elif head is not None and param.dim() >= 2:
-            num_heads = _get_num_heads(model)
-            total = param.shape[0]
-            head_dim = total // num_heads
-            start = head * head_dim
-            end = start + head_dim
+        elif head is not None:
+            if param.dim() < 2:
+                raise ValueError(
+                    f"head-targeted zero needs a parameter with at least 2 dimensions, "
+                    f"got shape {list(param.shape)}")
+            start, end, head = _head_slice(model, param, head)
             param[start:end].zero_()
             return f"Zeroed head {head} (rows {start}:{end})"
         else:
@@ -106,6 +229,14 @@ def op_zero(model, param, neuron=None, head=None):
 
 def op_clamp(param, min_val=-1.0, max_val=1.0):
     """Clamp all values to a range."""
+    min_val = _finite_number("min_val", min_val)
+    max_val = _finite_number("max_val", max_val)
+    if min_val > max_val:
+        raise ValueError(
+            f"clamp min ({min_val}) must not exceed max ({max_val})")
+    _require_floating(param, "clamp")
+    if param.numel() == 0:
+        raise ValueError("clamp needs a non-empty parameter")
     with torch.no_grad():
         old_min = param.min().item()
         old_max = param.max().item()
@@ -117,6 +248,10 @@ def op_clamp(param, min_val=-1.0, max_val=1.0):
 
 def op_set(param, value):
     """Set a scalar param to exact value."""
+    value = _finite_number("value", value)
+    _require_floating(param, "set")
+    if param.numel() == 0:
+        raise ValueError("set needs a non-empty parameter")
     with torch.no_grad():
         if param.dim() == 0:
             old = param.item()
@@ -133,8 +268,18 @@ def op_set(param, value):
 
 def op_reset(param, method="kaiming"):
     """Reset param to init values."""
+    method_norm = method.strip().lower() if isinstance(method, str) else method
+    if method_norm not in ("zeros", "ones", "kaiming", "xavier"):
+        raise ValueError(
+            f"unknown reset method {method!r}: expected one of "
+            "'zeros', 'ones', 'kaiming', 'xavier'")
+    if method_norm in ("kaiming", "xavier"):
+        _require_floating(param, "reset")
+    method = method_norm
     with torch.no_grad():
-        old_norm = param.norm().item()
+        # float() so zeros/ones resets also work on int/bool params (norm()
+        # itself requires a floating point or complex input)
+        old_norm = param.float().norm().item()
         if method == "zeros":
             param.zero_()
         elif method == "ones":
@@ -149,7 +294,7 @@ def op_reset(param, method="kaiming"):
                 torch.nn.init.xavier_uniform_(param)
             else:
                 param.zero_()
-        new_norm = param.norm().item()
+        new_norm = param.float().norm().item()
         return f"Reset ({method}): norm {old_norm:.4f} -> {new_norm:.4f}"
 
 
@@ -159,11 +304,12 @@ def interactive_mode(model, tokenizer, device):
     print("Commands:")
     print("  list [filter]        - List parameters")
     print("  info <name>          - Show param stats")
-    print("  scale <name> <factor> [neuron=N]")
+    print("  scale <name> <factor> [neuron=N] [head=N]")
     print("  zero <name> [neuron=N] [head=N]")
     print("  set <name> <value>")
     print("  clamp <name> <min> <max>")
     print("  reset <name> [method]")
+    print("  noise <name> <scale> [seed=N]")
     print("  test <prompt>        - Generate response")
     print("  undo                 - Undo last operation")
     print("  save <path>          - Save modified model")
@@ -218,13 +364,17 @@ def interactive_mode(model, tokenizer, device):
                 target = rest[0]
                 factor = float(rest[1])
                 neuron = None
+                head = None
                 for r in rest[2:]:
                     if r.startswith("neuron="):
                         neuron = int(r.split("=")[1])
+                    if r.startswith("head="):
+                        head = int(r.split("=")[1])
                 matches = find_param(model, target)
                 for name, param in matches:
-                    history.append((name, param.data.clone()))
-                    result = op_scale(model, param, neuron=neuron, factor=factor)
+                    backup = param.data.clone()
+                    result = op_scale(model, param, neuron=neuron, head=head, factor=factor)
+                    history.append((name, backup))
                     print(f"  {name}: {result}")
             except Exception as e:
                 print(f"  Error: {e}")
@@ -242,8 +392,9 @@ def interactive_mode(model, tokenizer, device):
                         head = int(r.split("=")[1])
                 matches = find_param(model, target)
                 for name, param in matches:
-                    history.append((name, param.data.clone()))
+                    backup = param.data.clone()
                     result = op_zero(model, param, neuron=neuron, head=head)
+                    history.append((name, backup))
                     print(f"  {name}: {result}")
             except Exception as e:
                 print(f"  Error: {e}")
@@ -255,8 +406,9 @@ def interactive_mode(model, tokenizer, device):
                 value = float(rest[1])
                 matches = find_param(model, target)
                 for name, param in matches:
-                    history.append((name, param.data.clone()))
+                    backup = param.data.clone()
                     result = op_set(param, value)
+                    history.append((name, backup))
                     print(f"  {name}: {result}")
             except Exception as e:
                 print(f"  Error: {e}")
@@ -269,8 +421,9 @@ def interactive_mode(model, tokenizer, device):
                 max_val = float(rest[2])
                 matches = find_param(model, target)
                 for name, param in matches:
-                    history.append((name, param.data.clone()))
+                    backup = param.data.clone()
                     result = op_clamp(param, min_val, max_val)
+                    history.append((name, backup))
                     print(f"  {name}: {result}")
             except Exception as e:
                 print(f"  Error: {e}")
@@ -282,8 +435,27 @@ def interactive_mode(model, tokenizer, device):
                 method = rest[1] if len(rest) > 1 else "kaiming"
                 matches = find_param(model, target)
                 for name, param in matches:
-                    history.append((name, param.data.clone()))
+                    backup = param.data.clone()
                     result = op_reset(param, method)
+                    history.append((name, backup))
+                    print(f"  {name}: {result}")
+            except Exception as e:
+                print(f"  Error: {e}")
+
+        elif action == "noise":
+            try:
+                rest = parts[1].split()
+                target = rest[0]
+                scale = float(rest[1]) if len(rest) > 1 else 0.1
+                seed = None
+                for r in rest[2:]:
+                    if r.startswith("seed="):
+                        seed = int(r.split("=")[1])
+                matches = find_param(model, target)
+                for name, param in matches:
+                    backup = param.data.clone()
+                    result = op_noise(param, scale=scale, seed=seed)
+                    history.append((name, backup))
                     print(f"  {name}: {result}")
             except Exception as e:
                 print(f"  Error: {e}")
@@ -328,13 +500,40 @@ def main():
     parser.add_argument("--min", type=float, default=-1.0, dest="min_val", help="Clamp min")
     parser.add_argument("--max", type=float, default=1.0, dest="max_val", help="Clamp max")
     parser.add_argument("--method", type=str, default="kaiming", help="Reset method")
+    parser.add_argument("--seed", type=int, default=None, help="Seed for the noise operation")
+    parser.add_argument("--trust-remote-code", action="store_true",
+                        help="Execute custom code from the model repo (only for repos you trust)")
     parser.add_argument("--test", type=str, default=None, help="Test prompt (run before and after)")
     parser.add_argument("--save", type=str, default=None, help="Save modified model")
     parser.add_argument("--interactive", "-i", action="store_true", help="Interactive mode")
     args = parser.parse_args()
 
+    if not args.hf and args.model.lower().endswith((".pt", ".pth", ".bin", ".safetensors")):
+        parser.error("surgery needs a runnable HF model (it edits parameters by name and can "
+                     "generate test output); pass --hf with a model id or folder")
+
+    if args.op == "set" and args.value is None:
+        parser.error("--value is required for --op set")
+    try:
+        if args.op == "scale":
+            _finite_number("factor", args.factor)
+        elif args.op == "noise":
+            noise_scale = _finite_number("factor", args.factor)
+            if noise_scale < 0:
+                raise ValueError(f"noise scale must not be negative, got {noise_scale}")
+        elif args.op == "clamp":
+            clamp_min = _finite_number("min", args.min_val)
+            clamp_max = _finite_number("max", args.max_val)
+            if clamp_min > clamp_max:
+                raise ValueError(
+                    f"clamp min ({clamp_min}) must not exceed max ({clamp_max})")
+        elif args.op == "set":
+            _finite_number("value", args.value)
+    except ValueError as e:
+        parser.error(str(e))
+
     print(f"Loading: {args.model}")
-    model, tokenizer, device = load_model(args.model, hf=True)
+    model, tokenizer, device = load_model(args.model, hf=True, trust_remote_code=args.trust_remote_code)
     model.eval()
 
     if args.interactive:
@@ -373,6 +572,8 @@ def main():
             result = op_set(param, args.value)
         elif args.op == "reset":
             result = op_reset(param, args.method)
+        elif args.op == "noise":
+            result = op_noise(param, scale=args.factor, seed=args.seed)
         else:
             result = "Unknown op"
         print(f"  {name}: {result}")

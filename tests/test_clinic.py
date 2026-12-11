@@ -179,6 +179,7 @@ class TestTreatment:
                           "reset_norm_weights")
         result = apply_treatment(sd, rx)
         assert result.success
+        assert result.changed
         assert abs(sd["final_norm.weight"].mean().item() - 1.0) < 0.01
 
     def test_rollback(self):
@@ -205,6 +206,13 @@ class TestTreatment:
         assert result.success
         # Should NOT have changed the tensor
         assert sd["final_norm.weight"].mean().item() == 2.5
+
+    def test_advisory_is_success_without_change(self):
+        sd = {"w": torch.randn(8, 8)}
+        finding = Finding("token_collapse", "WARN", "w", {})
+        rx = Prescription("advisory_token_collapse", "Advisory", "low", finding, "advisory")
+        result = apply_treatment(sd, rx)
+        assert result.success and not result.changed
 
     def test_reinit_dead_neurons(self):
         sd = {"test.weight": torch.randn(64, 32)}

@@ -11,7 +11,6 @@ Usage:
     merged, manifest = graft_modules(["ckpt_a.pt", "ckpt_b.pt"])
 """
 
-import json
 import sys
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -151,7 +150,10 @@ def graft(checkpoints, strategy="best_per_layer"):
     checkpoints : list of str/Path
         Paths to checkpoint files (.pt, .pth, .safetensors, etc.).
     strategy : str
-        Currently only "best_per_layer" is supported.
+        "best_per_layer" (default, historical name) and its alias
+        "best_per_param" score and pick per parameter. "best_per_module"
+        delegates to :func:`graft_modules`, picking whole module groups.
+        Anything else raises ValueError instead of being silently ignored.
 
     Returns
     -------
@@ -160,6 +162,12 @@ def graft(checkpoints, strategy="best_per_layer"):
     """
     if not checkpoints:
         raise ValueError("At least one checkpoint is required.")
+    if strategy in ("best_per_module", "module"):
+        return graft_modules(checkpoints)
+    if strategy not in ("best_per_layer", "best_per_param", "best"):
+        raise ValueError(
+            f"Unknown graft strategy {strategy!r}; choose 'best_per_layer', "
+            "'best_per_param', or 'best_per_module'.")
 
     loaded = _load_checkpoints(checkpoints)
 
@@ -187,6 +195,7 @@ def graft(checkpoints, strategy="best_per_layer"):
     merged = {}
     sources = {}
     source_counts = defaultdict(int)
+    shape_skipped = 0
 
     for key in all_keys:
         # Gather candidates: (path, tensor) for checkpoints that have this key
@@ -194,6 +203,15 @@ def graft(checkpoints, strategy="best_per_layer"):
         for path, sd in loaded:
             if key in sd:
                 candidates.append((path, sd[key]))
+
+        # Only tensors matching the first checkpoint's shape/dtype for this
+        # key may compete; a different-shaped tensor belongs to a different
+        # architecture and must never win a graft slot.
+        primary = candidates[0][1]
+        matching = [(p, t) for p, t in candidates
+                    if t.shape == primary.shape and t.dtype == primary.dtype]
+        shape_skipped += len(candidates) - len(matching)
+        candidates = matching
 
         if len(candidates) == 1:
             # Only one checkpoint has this param — take it
@@ -239,6 +257,7 @@ def graft(checkpoints, strategy="best_per_layer"):
             "params_from_each_source": dict(source_counts),
             "overall_score_before": checkpoint_scores,
             "overall_score_after": float(merged_hs.overall),
+            "shape_mismatched_skipped": shape_skipped,
         },
     )
 
@@ -331,19 +350,52 @@ def graft_modules(checkpoints, module_level=True, depth=2):
     merged = {}
     sources = {}
     source_counts = defaultdict(int)
+    shape_skipped = 0
 
     for module_prefix, keys_in_group in groups.items():
-        # For each module group, score every checkpoint that has those keys
+        # Primary shape/dtype per key, from the first checkpoint that has it.
+        # A checkpoint may only win a module group with tensors matching
+        # those shapes; otherwise the group falls back to per-key grafting.
+        primary = {}
+        for key in keys_in_group:
+            for path, sd in loaded:
+                if key in sd:
+                    primary[key] = (sd[key].shape, sd[key].dtype)
+                    break
+
         scored = []
         for path, sd in loaded:
-            # Check which keys this checkpoint has for this group
-            available_keys = [k for k in keys_in_group if k in sd]
-            if not available_keys:
+            shape_skipped += sum(
+                1 for k in keys_in_group
+                if k in sd and (sd[k].shape, sd[k].dtype) != primary[k])
+            if any(k not in sd or (sd[k].shape, sd[k].dtype) != primary[k]
+                   for k in keys_in_group):
                 continue
-            module_score = _score_module_group(available_keys, sd)
-            scored.append((module_score, path, available_keys))
+            module_score = _score_module_group(keys_in_group, sd)
+            scored.append((module_score, path, list(keys_in_group)))
 
         if not scored:
+            # No checkpoint has the whole group in matching shapes:
+            # graft this group per-key among shape-matching candidates.
+            for key in keys_in_group:
+                cands = []
+                for path, sd in loaded:
+                    if key not in sd:
+                        continue
+                    if (sd[key].shape, sd[key].dtype) != primary[key]:
+                        continue
+                    cands.append((score_parameter(key, sd[key]), path, sd[key]))
+                if not cands:
+                    continue
+                cands.sort(key=lambda x: x[0], reverse=True)
+                best_s, best_p, best_t = cands[0]
+                merged[key] = best_t.clone()
+                sources[key] = {
+                    "source_checkpoint": best_p,
+                    "score": best_s,
+                    "runner_up_score": cands[1][0] if len(cands) > 1 else None,
+                }
+                source_counts[best_p] += 1
             continue
 
         scored.sort(key=lambda x: x[0], reverse=True)
@@ -351,34 +403,16 @@ def graft_modules(checkpoints, module_level=True, depth=2):
         runner_up_score = scored[1][0] if len(scored) > 1 else None
 
         # Copy all keys from the winning checkpoint for this module
-        best_sd = dict(loaded)[best_path] if False else None
-        for p, sd in loaded:
-            if p == best_path:
-                best_sd = sd
-                break
+        best_sd = next(sd for p, sd in loaded if p == best_path)
 
         for key in keys_in_group:
-            if key in best_sd:
-                merged[key] = best_sd[key].clone()
-                sources[key] = {
-                    "source_checkpoint": best_path,
-                    "score": best_score,
-                    "runner_up_score": runner_up_score,
-                }
-                source_counts[best_path] += 1
-            else:
-                # Key not in winning checkpoint — find it elsewhere
-                for path, sd in loaded:
-                    if key in sd:
-                        param_score = score_parameter(key, sd[key])
-                        merged[key] = sd[key].clone()
-                        sources[key] = {
-                            "source_checkpoint": path,
-                            "score": param_score,
-                            "runner_up_score": None,
-                        }
-                        source_counts[path] += 1
-                        break
+            merged[key] = best_sd[key].clone()
+            sources[key] = {
+                "source_checkpoint": best_path,
+                "score": best_score,
+                "runner_up_score": runner_up_score,
+            }
+            source_counts[best_path] += 1
 
     # Compute merged score
     merged_findings = diagnose(merged, verbose=False, plugins=False)
@@ -391,6 +425,7 @@ def graft_modules(checkpoints, module_level=True, depth=2):
             "params_from_each_source": dict(source_counts),
             "overall_score_before": checkpoint_scores,
             "overall_score_after": float(merged_hs.overall),
+            "shape_mismatched_skipped": shape_skipped,
         },
     )
 

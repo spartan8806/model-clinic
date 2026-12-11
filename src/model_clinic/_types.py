@@ -35,6 +35,8 @@ class TreatmentResult:
     success: bool
     description: str
     backup: Any = None    # cloned tensor for rollback
+    changed: bool = True  # whether the tensor actually differs from backup
+                          # (advisory/no-op treatments report False)
 
 
 @dataclass

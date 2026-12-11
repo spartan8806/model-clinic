@@ -104,43 +104,52 @@ def eval_coherence(model, tokenizer, device, prompts=None, max_tokens=60):
     return coherent, len(prompts), results
 
 
-def eval_perplexity(model, tokenizer, device, prompts=None):
-    """Compute average perplexity across prompts.
+def eval_perplexity(model, tokenizer, device, prompts=None, max_new_tokens=60):
+    """Perplexity of each prompt's own greedy continuation.
 
-    Returns:
-        float: perplexity value
+    For every prompt the model generates a reply (greedy, like
+    :func:`generate`), then the reply tokens are scored under the model
+    conditioned on prompt + reply. The result is token-weighted across
+    prompts: exp(total NLL / total scored tokens). Prompts whose generation
+    is empty contribute nothing. This measures how surprised the model is
+    by its own output, so a treatment that degrades generation raises it.
     """
     prompts = prompts or DEFAULT_PROMPTS
     model.eval()
-    total_loss = 0
-    count = 0
+    total_nll = 0.0
+    total_tokens = 0
 
     for prompt in prompts:
-        messages = [
-            {"role": "user", "content": prompt},
-            {"role": "assistant", "content": "The answer is well known."},
-        ]
+        response = generate(model, tokenizer, device, prompt, max_new_tokens)
+        if not response:
+            continue
+        messages = [{"role": "user", "content": prompt}]
         try:
-            text = tokenizer.apply_chat_template(
-                messages, tokenize=False, add_generation_prompt=False
+            prompt_text = tokenizer.apply_chat_template(
+                messages, tokenize=False, add_generation_prompt=True
             )
         except Exception:
-            text = prompt + " The answer is well known."
-
-        encoded = tokenizer(text, return_tensors="pt").to(device)
-        if encoded["input_ids"].size(1) < 5:
+            prompt_text = prompt
+        prompt_ids = tokenizer(prompt_text, return_tensors="pt")["input_ids"]
+        full_text = prompt_text + response
+        full_ids = tokenizer(full_text, return_tensors="pt")["input_ids"]
+        scored = full_ids.size(1) - prompt_ids.size(1)
+        if scored <= 0:
             continue
 
         with torch.no_grad():
-            outputs = model(
-                input_ids=encoded["input_ids"],
-                labels=encoded["input_ids"],
-            )
-            total_loss += outputs.loss.item()
-            count += 1
+            logits = model(input_ids=full_ids.to(device)).logits
+            log_probs = F.log_softmax(logits[0, :-1].float(), dim=-1)
+            targets = full_ids[0, 1:].to(device)
+            token_nll = -log_probs.gather(1, targets.unsqueeze(1)).squeeze(1)
+            # Positions predicting prompt tokens are indices < prompt_len-1.
+            response_nll = token_nll[prompt_ids.size(1) - 1:]
+            total_nll += response_nll.sum().item()
+            total_tokens += int(response_nll.numel())
 
-    avg = total_loss / max(count, 1)
-    return round(torch.exp(torch.tensor(avg)).item(), 2)
+    if not total_tokens:
+        return float("inf")
+    return round(float(torch.exp(torch.tensor(total_nll / total_tokens)).item()), 2)
 
 
 def eval_logit_entropy(model, tokenizer, device, prompts=None):

@@ -32,11 +32,29 @@ def _load_model(args):
     return model
 
 
-def _get_calibration(args):
+def _resolve_tokenizer(args, model=None):
+    """Tokenizer for text calibration: --tokenizer first, then model.tokenizer."""
+    path = getattr(args, "tokenizer", None)
+    if path:
+        from transformers import AutoTokenizer
+
+        return AutoTokenizer.from_pretrained(path)
+    tokenizer = getattr(model, "tokenizer", None) if model is not None else None
+    return tokenizer
+
+
+def _get_calibration(args, model=None):
     """Return a list of input tensors for calibration."""
     if args.data:
         from model_clinic._repair.calibration import load_calibration_data
-        return load_calibration_data(args.data)
+        tokenizer = _resolve_tokenizer(args, model)
+        if tokenizer is None and not args.data.endswith(".pt"):
+            raise ValueError(
+                "Text calibration data (.jsonl/.txt) needs a tokenizer: pass "
+                "--tokenizer <model-or-path>, or use a model class exposing "
+                ".tokenizer. (.pt calibration needs no tokenizer.)"
+            )
+        return load_calibration_data(args.data, tokenizer=tokenizer)
     else:
         from model_clinic._repair.calibration import generate_random_calibration
         print("No --data provided, using random calibration data.", file=sys.stderr)
@@ -57,6 +75,7 @@ def main_audit():
         help="Dotted Python path to the model class (e.g. 'my_pkg.MyModel')",
     )
     parser.add_argument("--data", default=None, help="Calibration data file (.jsonl/.txt/.pt)")
+    parser.add_argument("--tokenizer", default=None, help="Tokenizer for .jsonl/.txt calibration (model id or folder)")
     parser.add_argument("--device", default="cpu", help="Device to run on (default: cpu)")
     parser.add_argument("--json", action="store_true", dest="json_output",
                         help="Output in JSON format")
@@ -68,7 +87,7 @@ def main_audit():
 
     print(f"Loading model from {args.model} ...", file=sys.stderr)
     model = _load_model(args)
-    calibration = _get_calibration(args)
+    calibration = _get_calibration(args, model)
 
     print(f"Running activation audit ({len(calibration)} samples) ...", file=sys.stderr)
     stats = activation_audit(model, calibration, device=args.device)
@@ -76,23 +95,9 @@ def main_audit():
 
     if args.json_output:
         import json
-        out = {
-            "layers": {
-                name: {
-                    "input_rank": round(s.input_rank, 4),
-                    "output_rank": round(s.output_rank, 4),
-                    "rank_change": round(s.rank_change, 4),
-                    "input_entropy": round(s.input_entropy, 4),
-                    "output_entropy": round(s.output_entropy, 4),
-                    "entropy_change": round(s.entropy_change, 4),
-                    "cosine_similarity": round(s.cosine_similarity, 4),
-                    "norm_ratio": round(s.norm_ratio, 4),
-                }
-                for name, s in stats.items()
-            },
-            "destructive": destructive,
-        }
-        print(json.dumps(out, indent=2))
+        from model_clinic._repair.activation import ActivationReport
+
+        print(json.dumps(ActivationReport.from_stats(stats).to_dict(), indent=2))
         return
 
     # Table output
@@ -127,6 +132,7 @@ def main_repair():
         help="Dotted Python path to the model class (e.g. 'my_pkg.MyModel')",
     )
     parser.add_argument("--data", default=None, help="Calibration data file (.jsonl/.txt/.pt)")
+    parser.add_argument("--tokenizer", default=None, help="Tokenizer for .jsonl/.txt calibration (model id or folder)")
     parser.add_argument("--device", default="cpu", help="Device to run on (default: cpu)")
     parser.add_argument("--strategy", default="shrink",
                         choices=["shrink", "passthrough", "interpolate"],
@@ -135,6 +141,8 @@ def main_repair():
                         help="Factor for shrink strategy (default: 0.1)")
     parser.add_argument("-o", "--output", default="repaired.pt",
                         help="Output path (default: repaired.pt)")
+    parser.add_argument("--no-rollback", action="store_true",
+                        help="Save even if the repair makes the audit worse")
     args = parser.parse_args()
 
     from model_clinic._repair.activation import (
@@ -143,7 +151,7 @@ def main_repair():
 
     print(f"Loading model from {args.model} ...", file=sys.stderr)
     model = _load_model(args)
-    calibration = _get_calibration(args)
+    calibration = _get_calibration(args, model)
 
     print(f"Running activation audit ({len(calibration)} samples) ...", file=sys.stderr)
     stats = activation_audit(model, calibration, device=args.device)
@@ -154,13 +162,44 @@ def main_repair():
         return
 
     print(f"Found {len(destructive)} destructive layers: {', '.join(destructive)}")
-    print(f"Applying '{args.strategy}' repair ...")
 
+    # Backup the parameters the repair may touch, for rollback.
+    backup = {
+        name: param.detach().clone()
+        for name, param in model.named_parameters()
+        if any(name == layer or name.startswith(layer + ".") for layer in destructive)
+    }
+
+    print(f"Applying '{args.strategy}' repair ...")
     sd, repaired = activation_repair(
         model, destructive,
         strategy=args.strategy,
         shrink_factor=args.shrink_factor,
     )
+
+    if not repaired:
+        print("No layers could be repaired (none matched). Not saving.")
+        return
+
+    # Validate: re-audit the repaired model. A net-worse audit rolls back
+    # and saves nothing, mirroring treat's measured-regression gate.
+    stats_after = activation_audit(model, calibration, device=args.device)
+    destructive_after = find_destructive_layers(stats_after)
+    print(f"Destructive layers after repair: {len(destructive_after)} "
+          f"(was {len(destructive)})")
+
+    if len(destructive_after) > len(destructive) and not args.no_rollback:
+        with torch.no_grad():
+            for name, param in model.named_parameters():
+                if name in backup:
+                    param.copy_(backup[name])
+        print("ROLLED BACK: repair made the audit worse. Not saving. "
+              "(Pass --no-rollback to save anyway.)")
+        return
+
+    still = [name for name in repaired if name in destructive_after]
+    if still:
+        print(f"Warning: still destructive after repair: {', '.join(still)}")
 
     torch.save(sd, args.output)
     print(f"Repaired {len(repaired)} layers. Saved to {args.output}")
@@ -173,10 +212,20 @@ def main_repair():
 # ---------------------------------------------------------------------------
 
 def main():
-    """Dispatched from cli.py — should not normally be called directly."""
-    # This gets invoked as 'activation-audit' or 'activation-repair' from the
-    # CLI router.  The sys.argv[0] tells us which sub-command.
-    if "repair" in sys.argv[0]:
+    """Dispatched from cli.py — should not normally be called directly.
+
+    cli.py rewrites argv[0] to "model-clinic <command>", but tolerate a
+    direct call with the subcommand still in argv[1] as well.
+    """
+    argv = sys.argv
+    subcommand = argv[1] if len(argv) > 1 else ""
+    if subcommand in ("activation-repair", "repair"):
+        sys.argv = [argv[0]] + argv[2:]
+        main_repair()
+    elif subcommand == "activation-audit":
+        sys.argv = [argv[0]] + argv[2:]
+        main_audit()
+    elif "repair" in argv[0]:
         main_repair()
     else:
         main_audit()

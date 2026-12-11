@@ -13,6 +13,8 @@ Usage:
     model-clinic neurons --prompts "What is 2+2?"
     model-clinic attention "What is the capital of France?"
     model-clinic logit-lens "The sky is"
+    model-clinic trace --llama-url http://127.0.0.1:8080 --no-browser --port 18747
+    model-clinic chat --no-browser --port 18747
     model-clinic badge checkpoint.pt
     model-clinic badge checkpoint.pt --svg
     model-clinic badge checkpoint.pt --svg -o badge.svg
@@ -25,7 +27,7 @@ Usage:
 import sys
 
 
-def main():
+def _dispatch():
     """Route to subcommand or show help."""
     # For sub-tools, delegate directly to their main() with sys.argv rewritten.
     # This avoids duplicating argparse definitions and keeps each tool self-contained.
@@ -43,6 +45,16 @@ def main():
 
     if command == "convert":
         _cmd_convert()
+        return
+
+    if command in ("trace", "chat"):
+        # trace: live token stream. chat: multi-turn long-chat workspace.
+        from model_clinic._tools.graph_workspace import main as workspace_main
+        args = sys.argv[2:]
+        if not any(a == "--page" or a.startswith("--page=") for a in args):
+            args = ["--page", command, *args]
+        sys.argv = [f"model-clinic {command}"] + args
+        workspace_main(args)
         return
 
     # Plugin commands
@@ -81,6 +93,9 @@ def main():
         "graft": "model_clinic._tools.graft_cmd",
         "activation-audit": "model_clinic._tools.activation_cmd",
         "activation-repair": "model_clinic._tools.activation_cmd",
+        "steer-build": "model_clinic._tools.steer_build",
+        "steer-sweep": "model_clinic._tools.steer_sweep",
+        "prescribe": "model_clinic._tools.prescribe",
     }
 
     if command in _TOOL_MAP:
@@ -145,6 +160,15 @@ def _cmd_convert():
         )
 
 
+def main():
+    """CLI entry point: validation errors print cleanly instead of tracebacking."""
+    try:
+        _dispatch()
+    except ValueError as error:
+        print(f"model-clinic: error: {error}", file=sys.stderr)
+        sys.exit(1)
+
+
 def _print_help():
     print("""model-clinic — Diagnose, treat, and understand neural network models
 
@@ -160,6 +184,8 @@ Commands:
   neurons     Profile neuron activations across prompts
   attention   Attention patterns per head per layer
   logit-lens  Watch predictions form layer by layer
+  trace       Live token trace: every prompt, thinking and answer token
+  chat        Long chats: multi-turn memory with per-token confidence
   validate    Verify a checkpoint loads and infers correctly
   report      Generate an HTML diagnostic report
   dashboard   Serve an interactive model health dashboard in your browser

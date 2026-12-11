@@ -31,7 +31,7 @@ from model_clinic._eval import (
     eval_coherence, eval_perplexity, eval_logit_entropy, eval_diversity,
     DEFAULT_PROMPTS, EXAMPLE_RUNTIME_PROMPTS,
 )
-from model_clinic._utils import safe_str, to_float
+from model_clinic._utils import _is_metadata_tensor, require_model_weights, safe_str, to_float
 from model_clinic._health_score import compute_health_score, print_health_score
 from model_clinic._references import format_references
 
@@ -53,29 +53,6 @@ MAX_TENSOR_PAIRWISE = 10_000_000   # Skip tensors larger than this for pairwise 
 KURTOSIS_SAMPLE_SIZE = 1_000_000   # Sample size for kurtosis estimation
 ROW_SAMPLE_SIZE = 200              # Max rows to sample for duplicate detection
 CLAMP_SIGMA = 4.0                  # Default sigma for outlier clamping
-
-
-# ── Metadata filter ───────────────────────────────────────────────────────
-
-# Growth/tracking tensor keywords — these are counters, indices, and EMA
-# accumulators from neural growth systems, NOT model weights.
-_METADATA_KEYWORDS = frozenset([
-    "neuron_age", "total_steps", "loss_idx", "gradient_sq_ema",
-    "original_size", "growth_mask", "growth_score", "neuron_mask",
-    "step_count", "update_count", "activation_count",
-    "last_growth_step", "neurons_born", "gradient_ema",
-    "activation_ema", "usefulness_score",
-])
-
-
-def _is_metadata_tensor(name, tensor):
-    """Return True if this tensor is a growth/tracking metadata param, not a model weight."""
-    name_lower = name.lower()
-    # Check for known metadata keywords in any segment of the param name
-    for kw in _METADATA_KEYWORDS:
-        if kw in name_lower:
-            return True
-    return False
 
 
 # ── Condition Registry ─────────────────────────────────────────────────────
@@ -105,6 +82,8 @@ class ConditionRegistry:
         context.setdefault("_all_tensor_names", set(state_dict.keys()))
         # Deduplicate detectors (same function may be registered under multiple names)
         seen_detectors = set()
+        eligible = [(n, t) for n, t in state_dict.items()
+                    if isinstance(t, torch.Tensor) and not _is_metadata_tensor(n, t)]
         for condition, detector in self._detectors.items():
             detector_id = id(detector)
             if detector_id in seen_detectors:
@@ -112,11 +91,7 @@ class ConditionRegistry:
             seen_detectors.add(detector_id)
             if verbose:
                 print(f"  Checking {condition}...")
-            for name, tensor in state_dict.items():
-                if not isinstance(tensor, torch.Tensor):
-                    continue
-                if _is_metadata_tensor(name, tensor):
-                    continue
+            for name, tensor in eligible:
                 results = detector(name, tensor, context)
                 if results:
                     findings.extend(results)
@@ -196,11 +171,29 @@ def _per_elem_norm(tensor):
     return tensor.norm().item() / (tensor.numel() ** 0.5)
 
 
+def _cached_stat(ctx, name, kind, fn):
+    """Memoize a per-tensor statistic in the diagnose context.
+
+    Detectors run one after another over the same state dict, and several
+    compute the identical full-tensor reduction (per-element norm, mean).
+    Caching the exact same expression under (name, kind) keeps findings
+    identical while skipping repeat passes over large tensors. The cache
+    lives in ctx, which diagnose() creates fresh per call.
+    """
+    if ctx is None:
+        return fn()
+    cache = ctx.setdefault("_stat_cache", {})
+    key = (name, kind)
+    if key not in cache:
+        cache[key] = fn()
+    return cache[key]
+
+
 def detect_exploding_norm(name, tensor, ctx):
     """Per-element norm too high."""
     if tensor.numel() <= 10:
         return []
-    per_elem = _per_elem_norm(tensor)
+    per_elem = _cached_stat(ctx, name, "per_elem_norm", lambda: _per_elem_norm(tensor))
     # Bias tensors and attention projections naturally have higher norms
     threshold = EXPLODING_NORM_BIAS_THRESHOLD if "bias" in name.lower() else EXPLODING_NORM_THRESHOLD
     if per_elem > threshold:
@@ -213,7 +206,7 @@ def detect_vanishing_norm(name, tensor, ctx):
     """Near-zero parameters (not bias/gate)."""
     if tensor.numel() <= 100 or "bias" in name or "gate" in name:
         return []
-    per_elem = _per_elem_norm(tensor)
+    per_elem = _cached_stat(ctx, name, "per_elem_norm", lambda: _per_elem_norm(tensor))
     if per_elem < VANISHING_NORM_THRESHOLD:
         return [Finding("vanishing_norm", "WARN", name,
                         {"per_elem_norm": per_elem, "shape": list(tensor.shape)})]
@@ -249,7 +242,7 @@ def detect_norm_drift(name, tensor, ctx):
         return []
     if not any(kw in name.lower() for kw in ["norm.weight", "layernorm", "rmsnorm"]):
         return []
-    mean_val = tensor.float().mean().item()
+    mean_val = _cached_stat(ctx, name, "mean_f32", lambda: tensor.float().mean().item())
     if abs(mean_val - 1.0) > NORM_DRIFT_THRESHOLD:
         return [Finding("norm_drift", "WARN", name,
                         {"mean": mean_val, "expected": 1.0})]
@@ -435,6 +428,21 @@ def detect_positional_issues(name, tensor, ctx):
     return findings
 
 
+def _deterministic_indices(total, count, key_text):
+    """First ``count`` of a seeded permutation of ``range(total)``.
+
+    Detectors sample rows/elements of large tensors; seeding by tensor name
+    and shape makes the sample (and therefore the findings) identical on
+    every run instead of depending on global torch RNG state.
+    """
+    import zlib
+
+    seed = zlib.crc32(f"{key_text}:{total}:{count}".encode()) & 0x7FFFFFFF
+    generator = torch.Generator(device="cpu")
+    generator.manual_seed(seed)
+    return torch.randperm(total, generator=generator)[:count]
+
+
 def detect_token_collapse(name, tensor, ctx):
     """Check if lm_head/output projection has near-identical rows (tokens that always get same score)."""
     if tensor.dim() != 2:
@@ -448,7 +456,7 @@ def detect_token_collapse(name, tensor, ctx):
     # Sample up to 500 rows
     sample_n = min(n_rows, 500)
     if sample_n < n_rows:
-        indices = torch.randperm(n_rows)[:sample_n]
+        indices = _deterministic_indices(n_rows, sample_n, name).to(tensor.device)
         sample = tensor[indices].float()
     else:
         sample = tensor.float()
@@ -489,10 +497,10 @@ def detect_gradient_noise(name, tensor, ctx):
     # Sample a submatrix if large
     max_dim = 256
     if m > max_dim:
-        row_idx = torch.randperm(m)[:max_dim]
+        row_idx = _deterministic_indices(m, max_dim, name).to(t.device)
         t = t[row_idx]
     if t.shape[1] > max_dim:
-        col_idx = torch.randperm(n)[:max_dim]
+        col_idx = _deterministic_indices(n, max_dim, name + ":cols").to(t.device)
         t = t[:, col_idx]
     try:
         sv = torch.linalg.svdvals(t)
@@ -529,7 +537,7 @@ def _collect_layer_norms(name, tensor, ctx):
     layer_idx = int(match.group(1))
     layer_norms = ctx.setdefault("_layer_weight_norms", {})
     norms_list = layer_norms.setdefault(layer_idx, [])
-    per_elem = tensor.float().norm().item() / (tensor.numel() ** 0.5)
+    per_elem = _cached_stat(ctx, name, "per_elem_norm_f32", lambda: tensor.float().norm().item() / (tensor.numel() ** 0.5))
     norms_list.append(per_elem)
     return []
 
@@ -613,10 +621,10 @@ def detect_lora_merge_artifacts(name, tensor, ctx):
     # Sample a 256x256 submatrix for SVD
     max_dim = 256
     if m > max_dim:
-        row_idx = torch.randperm(m)[:max_dim]
+        row_idx = _deterministic_indices(m, max_dim, name).to(t.device)
         t = t[row_idx]
     if t.shape[1] > max_dim:
-        col_idx = torch.randperm(t.shape[1])[:max_dim]
+        col_idx = _deterministic_indices(t.shape[1], max_dim, name + ":cols").to(t.device)
         t = t[:, col_idx]
     try:
         sv = torch.linalg.svdvals(t)
@@ -663,7 +671,7 @@ def detect_quantization_degradation(name, tensor, ctx):
     # Sample up to 100K elements
     sample_size = min(t.numel(), 100_000)
     if sample_size < t.numel():
-        indices = torch.randperm(t.numel())[:sample_size]
+        indices = _deterministic_indices(t.numel(), sample_size, name).to(t.device)
         sample = t[indices]
     else:
         sample = t
@@ -745,9 +753,9 @@ def post_detect_model_aging(ctx):
             max_dim = 256
             t = etensor
             if m > max_dim:
-                t = t[torch.randperm(m)[:max_dim]]
+                t = t[_deterministic_indices(m, max_dim, ename).to(t.device)]
             if t.shape[1] > max_dim:
-                t = t[:, torch.randperm(t.shape[1])[:max_dim]]
+                t = t[:, _deterministic_indices(t.shape[1], max_dim, ename + ":cols").to(t.device)]
             sv = torch.linalg.svdvals(t)
             sv_pos = sv[sv > 1e-10]
             if len(sv_pos) < 2:
@@ -803,7 +811,7 @@ def post_detect_model_aging(ctx):
             continue
         sample_n = min(n_rows, 500)
         if sample_n < n_rows:
-            indices = torch.randperm(n_rows)[:sample_n]
+            indices = _deterministic_indices(n_rows, sample_n, oname).to(otensor.device)
             sample = otensor[indices]
         else:
             sample = otensor
@@ -970,7 +978,7 @@ def _collect_causal_norms(name, tensor, ctx):
     if not match:
         return []
     layer_type = match.group(1)
-    per_elem = tensor.float().norm().item() / (tensor.numel() ** 0.5)
+    per_elem = _cached_stat(ctx, name, "per_elem_norm_f32", lambda: tensor.float().norm().item() / (tensor.numel() ** 0.5))
     causal_norms = ctx.setdefault("_causal_type_norms", {})
     entries = causal_norms.setdefault(layer_type, [])
     entries.append({"name": name, "per_elem_norm": per_elem})
@@ -1032,12 +1040,11 @@ def _collect_layer_isolation(name, tensor, ctx):
     isolation_data = ctx.setdefault("_layer_isolation_data", {})
     by_component = isolation_data.setdefault(component, {})
     # Store mean and std of the weight tensor for this layer
-    t = tensor.float()
     by_component[layer_idx] = {
         "name": name,
-        "mean": t.mean().item(),
-        "std": t.std().item(),
-        "per_elem_norm": t.norm().item() / (t.numel() ** 0.5),
+        "mean": _cached_stat(ctx, name, "mean_f32", lambda: tensor.float().mean().item()),
+        "std": tensor.float().std().item(),
+        "per_elem_norm": _cached_stat(ctx, name, "per_elem_norm_f32", lambda: tensor.float().norm().item() / (tensor.numel() ** 0.5)),
     }
     return []
 
@@ -1398,6 +1405,16 @@ def diagnose(state_dict, meta=None, verbose=False, plugins=True):
         If True (default), auto-load installed plugins before diagnosis.
         Set to False to skip plugin loading.
     """
+    if state_dict:
+        require_model_weights(state_dict)
+    # Detectors assume dense tensors (per-row norms, SVD, indexing). Sparse
+    # weights are analyzed as their dense equivalents — implicit zeros are
+    # real zeros. The caller's dict is not mutated.
+    if any(isinstance(t, torch.Tensor) and t.is_sparse for t in state_dict.values()):
+        state_dict = {
+            k: (v.coalesce().to_dense() if isinstance(v, torch.Tensor) and v.is_sparse else v)
+            for k, v in state_dict.items()
+        }
     if plugins:
         from model_clinic._plugins import load_plugins, plugins_loaded
         if not plugins_loaded():
@@ -1566,21 +1583,33 @@ def apply_treatment(state_dict, rx, dry_run=False):
     """Apply a single prescription. Returns TreatmentResult."""
     name = rx.finding.param_name
     if name not in state_dict:
-        return TreatmentResult(rx, False, f"Parameter {name} not found")
+        return TreatmentResult(rx, False, f"Parameter {name} not found", changed=False)
 
     tensor = state_dict[name]
 
+    # Treatments mutate dense storage in place; a sparse tensor cannot be
+    # treated safely (diagnose analyzes its dense equivalent, but writing
+    # back would silently change format/semantics).
+    if isinstance(tensor, torch.Tensor) and tensor.is_sparse:
+        return TreatmentResult(
+            rx, False, "Sparse tensors are not treatable in place; "
+            "densify the checkpoint first", changed=False)
+
     # Skip non-float tensors (counters, indices, flags)
     if not tensor.is_floating_point():
-        return TreatmentResult(rx, False, f"Skipped non-float tensor ({tensor.dtype})")
+        return TreatmentResult(rx, False, f"Skipped non-float tensor ({tensor.dtype})", changed=False)
 
     backup = tensor.clone()
 
     if dry_run:
-        return TreatmentResult(rx, True, f"[DRY RUN] Would apply {rx.action} to {name}", backup)
+        # changed=True means "would change" — a preview, not a measurement.
+        return TreatmentResult(rx, True, f"[DRY RUN] Would apply {rx.action} to {name}", backup, changed=True)
 
     success, desc = _do_treatment(tensor, rx)
-    return TreatmentResult(rx, success, desc, backup)
+    # Exact comparison, but NaN-aware: torch.equal reports a NaN-containing
+    # tensor as unequal to its own clone, which would mark no-ops as changes.
+    changed = not torch.allclose(tensor, backup, rtol=0, atol=0, equal_nan=True)
+    return TreatmentResult(rx, success, desc, backup, changed=changed)
 
 
 def _do_treatment(tensor, rx):
@@ -1677,13 +1706,16 @@ def _do_treatment(tensor, rx):
                 normed = t / norms
                 n = min(tensor.shape[0], 200)
                 sims = normed[:n] @ normed[:n].T
-                mask = ~torch.eye(n, dtype=torch.bool, device=sims.device)
-                dups = (sims[mask] > SIMILARITY_THRESHOLD).nonzero(as_tuple=True)[0]
-                # Add small noise to break symmetry
-                for idx in range(min(len(dups), 100)):
-                    row = dups[idx].item() // (n - 1)
+                # Upper-triangular pairs (i < j) above the threshold. (The old
+                # code flattened the off-diagonal mask and divided by n-1,
+                # which decoded the wrong row for most pairs.)
+                pair_rows, pair_cols = torch.triu_indices(n, n, offset=1, device=sims.device)
+                dup_mask = sims[pair_rows, pair_cols] > SIMILARITY_THRESHOLD
+                rows = torch.unique(torch.cat([pair_rows[dup_mask], pair_cols[dup_mask]]))
+                # Add small noise to break symmetry, once per affected row.
+                for row in rows[:100].tolist():
                     tensor[row] += torch.randn_like(tensor[row]) * noise_scale
-                return True, f"Perturbed {min(len(dups), 100)} near-duplicate rows"
+                return True, f"Perturbed {min(len(rows), 100)} near-duplicate rows"
         return False, "Not a 2D tensor"
 
     elif action == "spectral_denoise":
@@ -1705,6 +1737,8 @@ def _do_treatment(tensor, rx):
                     f"cond {report.condition_before:.0f} -> {report.condition_after:.0f}, "
                     f"energy retained {report.energy_retained:.4f}"
                 )
+            if report.condition_before == float("inf"):
+                return True, "SVD failed (possibly non-finite tensor) — left unchanged"
             return True, "Already well-conditioned — no change needed"
 
     elif action == "advisory":
@@ -2092,10 +2126,12 @@ def run_exam(args):
             if not args.quiet:
                 print(f"Using {profile.name} profile ({len(profile.detectors)} detectors)")
             findings = profile.diagnose(state_dict, meta_dict, verbose=verbose)
-            # Show baseline comparison
+            # Show baseline comparison with actual values (advisory only:
+            # out-of-range baselines print a marker, they add no findings)
             if not args.quiet and not getattr(args, "json", False):
                 baselines = profile.healthy_baselines()
                 if baselines:
+                    actuals = {r["metric"]: r for r in profile.check_baselines(state_dict)}
                     print(f"\n  Healthy baselines for {profile.name}:")
                     for metric, rng in baselines.items():
                         parts = []
@@ -2103,7 +2139,11 @@ def run_exam(args):
                             parts.append(f"min={rng['min']}")
                         if "max" in rng:
                             parts.append(f"max={rng['max']}")
-                        print(f"    {metric}: {', '.join(parts)}")
+                        suffix = ""
+                        if metric in actuals:
+                            actual = actuals[metric]
+                            suffix = f" actual={actual['actual']:.4g}" + ("" if actual["within"] else "  <-- OUT OF RANGE")
+                        print(f"    {metric}: {', '.join(parts)}{suffix}")
                     print()
         else:
             findings = diagnose(state_dict, meta_dict, verbose=verbose)
@@ -2163,6 +2203,7 @@ def run_exam(args):
             json.dump(report.to_dict(), f, indent=2, default=str)
         if not args.quiet:
             print(f"\nExported to {args.export}")
+    return health
 
 
 def run_treat(args):
@@ -2251,13 +2292,13 @@ def run_treat(args):
             print(f"  [{i+1}/{len(prescriptions)}] Applying {rx.name}...")
         result = apply_treatment(state_dict, rx, dry_run=dry_run)
         if not args.quiet:
-            status = "OK" if result.success else "FAIL"
+            status = "OK" if result.success and result.changed else "NO-OP" if result.success else "FAIL"
             risk = RISK_SYMBOL.get(rx.risk, rx.risk)
             print(f"  [{status}] Rx #{i+1} {rx.name} {risk}")
             print(f"    {result.description}")
         if not dry_run:
             manifest.record(result, state_dict)
-        if result.success:
+        if result.success and result.changed:
             applied.append(result)
 
     if not args.quiet:
@@ -2271,8 +2312,7 @@ def run_treat(args):
             print(f"{'='*80}")
         try:
             model, tokenizer, device = load_model(args.model, hf=args.hf)
-            if args.hf:
-                model.load_state_dict(state_dict)
+            model.load_state_dict(state_dict)
             after_score, after_total, results = eval_coherence(model, tokenizer, device)
             after_ppl = eval_perplexity(model, tokenizer, device)
             if not args.quiet:
@@ -2311,10 +2351,12 @@ def run_treat(args):
     if not dry_run:
         health_after = compute_health_score(diagnose(state_dict, meta_dict))
 
-        # Static-only rollback: when no runtime test was run, protect against a
-        # treatment that worsened the static health score. (When --test ran, the
-        # measured-regression rollback above already had final say.)
-        if (after_score is None and not rolled_back
+        # Static-only rollback: when no usable measured baseline exists,
+        # protect against a treatment that worsened the static health score.
+        # (When --test produced a before/after pair, the measured-regression
+        # rollback above already had final say; but if the before-test failed
+        # there is no measured baseline, so static is the only guard.)
+        if ((after_score is None or before_score is None) and not rolled_back
                 and not getattr(args, "no_rollback", False)
                 and applied and health_after.overall < health_before.overall):
             rolled_back = True
@@ -2345,7 +2387,7 @@ def run_treat(args):
 
     # Save
     if getattr(args, "save", None) and not dry_run and applied:
-        patched = save_state_dict(state_dict, args.model, args.save)
+        patched = save_state_dict(state_dict, args.model, args.save, hf=args.hf)
         if not args.quiet:
             print(f"\nSaved treated model to {args.save} ({patched} params patched)")
 

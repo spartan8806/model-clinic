@@ -9,6 +9,7 @@ no GPU or tokenizer required. PPL/coherence require a loadable model.
 """
 
 from dataclasses import dataclass, field
+import math
 from typing import Optional
 
 from model_clinic._types import HealthScore
@@ -33,6 +34,52 @@ def _pick_arrows():
 
 
 _UP, _DOWN, _FLAT = _pick_arrows()
+
+
+def _finite_or_none(value):
+    """Return *value* unchanged when finite numeric, else None.
+
+    Keeps NaN/Inf out of verdicts and machine-readable dicts, where a
+    bare float('nan') would silently compare False against everything
+    (and serialize to invalid strict JSON).
+    """
+    try:
+        return value if math.isfinite(float(value)) else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _ppl_signal(before, after) -> Optional[int]:
+    """Compare two PPL values: 1 improved, -1 regressed, 0 flat, None no evidence.
+
+    Perplexity comes from exp(mean NLL), so NaN means NaN logits/loss and
+    Inf means no scored tokens — both are real outcomes, not missing data.
+    A finite before -> NaN after is a regression; NaN/Inf before ->
+    finite positive after is an improvement. Both non-finite, or a
+    non-positive value (impossible for exp(NLL); a bogus sentinel), is
+    no evidence either way.
+    """
+    try:
+        b = float(before)
+        a = float(after)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if math.isnan(a):
+        return None if math.isnan(b) else -1
+    if math.isnan(b):
+        return 1 if (math.isfinite(a) and a > 0) else None
+    if a <= 0 or b <= 0:
+        return None
+    if math.isinf(a):
+        return None if math.isinf(b) else -1
+    if math.isinf(b):
+        return 1
+    factor = b / a
+    if factor > 1.02:
+        return 1
+    if factor < 0.98:
+        return -1
+    return 0
 
 
 @dataclass
@@ -63,28 +110,51 @@ class ValidationReport:
     def health_delta(self) -> Optional[int]:
         if self.health_before is None or self.health_after is None:
             return None
-        return self.health_after.overall - self.health_before.overall
+        try:
+            delta = self.health_after.overall - self.health_before.overall
+        except TypeError:
+            return None
+        # A NaN/Inf overall score is no evidence, not a zero delta.
+        return delta if _finite_or_none(delta) is not None else None
 
     @property
     def ppl_factor(self) -> Optional[float]:
-        """How many times better PPL got. >1 means improvement."""
+        """How many times better PPL got. >1 means improvement.
+
+        Only defined for finite positive values on both sides; NaN/Inf
+        transitions are judged by _ppl_signal in verdict() instead.
+        """
         if self.ppl_before is None or self.ppl_after is None:
             return None
-        if self.ppl_after <= 0:
+        try:
+            b = float(self.ppl_before)
+            a = float(self.ppl_after)
+        except (TypeError, ValueError, OverflowError):
             return None
-        return self.ppl_before / self.ppl_after
+        if not (math.isfinite(b) and math.isfinite(a)) or a <= 0 or b <= 0:
+            return None
+        return b / a
 
     @property
     def coherence_ratio_before(self) -> Optional[float]:
-        if not self.coherence_before or self.coherence_before[1] == 0:
-            return None
-        return self.coherence_before[0] / self.coherence_before[1]
+        return self._coherence_ratio(self.coherence_before)
 
     @property
     def coherence_ratio_after(self) -> Optional[float]:
-        if not self.coherence_after or self.coherence_after[1] == 0:
+        return self._coherence_ratio(self.coherence_after)
+
+    @staticmethod
+    def _coherence_ratio(pair) -> Optional[float]:
+        if not pair:
             return None
-        return self.coherence_after[0] / self.coherence_after[1]
+        try:
+            numerator, denominator = pair
+            if float(denominator) == 0:
+                return None
+            ratio = float(numerator) / float(denominator)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return ratio if math.isfinite(ratio) else None
 
     def verdict(self) -> str:
         """One of: IMPROVED, REGRESSED, NEUTRAL, INCONCLUSIVE.
@@ -104,13 +174,11 @@ class ValidationReport:
                 runtime_signals.append(-1)
             else:
                 runtime_signals.append(0)
-        if self.ppl_factor is not None:
-            if self.ppl_factor > 1.02:
-                runtime_signals.append(1)
-            elif self.ppl_factor < 0.98:
-                runtime_signals.append(-1)
-            else:
-                runtime_signals.append(0)
+        signal = None
+        if self.ppl_before is not None and self.ppl_after is not None:
+            signal = _ppl_signal(self.ppl_before, self.ppl_after)
+        if signal is not None:
+            runtime_signals.append(signal)
 
         if runtime_signals:
             if any(s < 0 for s in runtime_signals):
@@ -130,16 +198,17 @@ class ValidationReport:
 
     def to_dict(self) -> dict:
         def hs(h):
-            return None if h is None else {"overall": h.overall, "grade": h.grade}
+            return None if h is None else {
+                "overall": _finite_or_none(h.overall), "grade": h.grade}
         return {
             "applied": self.n_applied,
             "total": self.n_total,
             "health_before": hs(self.health_before),
             "health_after": hs(self.health_after),
             "health_delta": self.health_delta,
-            "ppl_before": self.ppl_before,
-            "ppl_after": self.ppl_after,
-            "ppl_factor": round(self.ppl_factor, 2) if self.ppl_factor else None,
+            "ppl_before": _finite_or_none(self.ppl_before),
+            "ppl_after": _finite_or_none(self.ppl_after),
+            "ppl_factor": round(self.ppl_factor, 2) if self.ppl_factor is not None else None,
             "coherence_before": self.coherence_ratio_before,
             "coherence_after": self.coherence_ratio_after,
             "rolled_back": self.rolled_back,
@@ -151,6 +220,11 @@ class ValidationReport:
 # ── rendering ───────────────────────────────────────────────────────────────
 
 def _arrow(delta: float, higher_is_better: bool) -> str:
+    try:
+        if math.isnan(float(delta)):
+            return f"{_DIM}{_FLAT}{_RESET}"
+    except (TypeError, ValueError, OverflowError):
+        return f"{_DIM}{_FLAT}{_RESET}"
     if abs(delta) < 1e-9:
         return f"{_DIM}{_FLAT}{_RESET}"
     good = (delta > 0) == higher_is_better
@@ -187,7 +261,8 @@ def print_validation_report(report: ValidationReport, file=None):
     print(f"  {'-'*12}  {'-'*12}  {'-'*12}  {'-'*16}", file=out)
 
     # Health (always present)
-    if report.health_before is not None and report.health_after is not None:
+    if report.health_before is not None and report.health_after is not None \
+            and report.health_delta is not None:
         hb, ha = report.health_before, report.health_after
         d = report.health_delta
         before_s = f"{hb.overall}/{hb.grade}"
@@ -198,16 +273,31 @@ def print_validation_report(report: ValidationReport, file=None):
     # PPL (only with --test)
     if report.ppl_before is not None and report.ppl_after is not None:
         factor = report.ppl_factor
+        signal = _ppl_signal(report.ppl_before, report.ppl_after)
         before_s = f"{report.ppl_before:.1f}"
         after_s = f"{report.ppl_after:.1f}"
-        if factor and factor >= 1.0:
+        if factor is not None and factor >= 1.0:
             change_s = f"{factor:.1f}x better"
-        elif factor:
+        elif factor is not None:
             change_s = f"{1/factor:.1f}x worse"
+        elif signal == 1:
+            change_s = "better"
+        elif signal == -1:
+            change_s = "worse"
         else:
             change_s = "—"
-        delta = report.ppl_before - report.ppl_after  # positive = improved
-        print(_row("PPL", before_s, after_s, change_s, _arrow(delta, higher_is_better=True)), file=out)
+        try:
+            delta = report.ppl_before - report.ppl_after  # positive = improved
+            finite_delta = math.isfinite(float(delta))
+        except (TypeError, ValueError, OverflowError):
+            finite_delta = False
+        if finite_delta:
+            arrow = _arrow(delta, higher_is_better=True)
+        elif signal is not None:
+            arrow = _arrow(float(signal), higher_is_better=True)
+        else:
+            arrow = _arrow(0.0, higher_is_better=True)
+        print(_row("PPL", before_s, after_s, change_s, arrow), file=out)
 
     # Coherence (only with --test)
     cb, ca = report.coherence_ratio_before, report.coherence_ratio_after

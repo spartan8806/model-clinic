@@ -7,6 +7,343 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [Unreleased]
+
+### Added
+
+- **Fork / edit thinking from the live trace page.** The token inspector on
+  `/trace` now offers the same actions as the chat page: Fork here, Force an
+  alternative token, and Ban token + fork before it. The continuation is
+  re-streamed from the kept token-id prefix (ephemerally server-side, so the
+  stored trace capture is not overwritten) and re-indexed after the kept
+  tokens. The chat fork re-indexes its continuation the same way and is
+  ephemeral for the same reason.
+- **Close thinking + fork.** Thinking-token inspectors on `/trace` and
+  `/chat` gain a "Close thinking + fork here" button: it inserts this
+  model's end-of-thinking marker (inferred from the prefix text, e.g.
+  `</think>`) after the selected token and continues as the answer — the
+  fix for a run that derives its result but burns the budget re-verifying.
+  MCP `fork_thought(close_thinking=True)` does the same server-side, and
+  the graph thought editor gains a "Close thinking at step" button that
+  fills its inject box with the marker for the current step.
+- **Insert your own words mid-thinking.** The same inspectors gain a text
+  box + "Fork with this text inserted": the text is tokenized as the fork
+  suffix at the selected token (the stream-injection edit), for premise
+  repairs that force/ban cannot express. MCP parity is the existing
+  `fork_thought(suffix=...)` parameter.
+- **Activation steering (§11.4 lever) on the transformers stream.** Set
+  `steering_path` (a `.pt` file holding one vector, one per chosen layer,
+  or a `{layer: vector}` dict), `steering_layers`, and
+  `steering_strength`: forward hooks add `strength × vector` to the chosen
+  decoder layers' outputs during generation, validated before the first
+  token and always removed afterwards (even on error/early close). The
+  llama.cpp backend refuses steering honestly (no hidden-state access).
+  Strength 0 is bit-identical to unsteered; the stream meta reports the
+  layers/strength, never the path. MCP `run_trace`/`run_chat`/
+  `fork_thought` accept the same three settings (validated client-side,
+  omitted from requests when no steering path is given), and the Live
+  Trace page gains steering vector/layers/strength controls (transformers
+  only, persisted with the form; forks inherit the current settings), and
+  the Chat page gains the same controls with the same validation,
+  persistence, and fork inheritance.
+- **Steering-vector builder (`model-clinic steer-build`).** Builds a
+  steering `.pt` file from contrastive prompt pairs (`--pos`/`--neg` or
+  `--pairs-file`): captures each chosen decoder layer's last-token hidden
+  state for positive vs negative prompts via the same hooks the consumer
+  steers with, and saves `mean(pos) − mean(neg)` per layer
+  (`{str(layer): vector}`, unit-normalized unless `--no-normalize`).
+  `--layers` picks absolute decoder layers (default: last), `--chat` wraps
+  prompts in the chat template, and output is written atomically,
+  refusing to overwrite without `--force`.
+- **Steering-strength sweep (`model-clinic steer-sweep`).** Tries a
+  steering vector at many strengths (`--strengths`, default −2…4) on one
+  prompt, scoring each run by mean token entropy and distinct-token
+  ratio through the same `hf_stream` path the live trace uses, then
+  recommends the gentlest strength with the lowest entropy among
+  non-collapsed (distinct ≥ 0.5) rows — or reports honestly that none
+  qualifies. Greedy by default for determinism; `--json` writes the
+  full table, `--layers`/`--max-tokens`/`--temperature`/`--seed` mirror
+  the stream settings.
+- **Entropy-spike anomaly stop (detect step, §11.1).** Optional
+  `anomaly_factor` (1–1000) halts a transformers stream when a token's
+  exact entropy exceeds the factor × median entropy of the previous 16
+  tokens (after a 16-token warmup): the token is flagged, an `anomaly`
+  record is emitted, and the run ends with stop=`anomaly`. The llama.cpp
+  backend refuses it (top-k lower-bound entropy only). MCP live-trace
+  tools accept and surface it, and the Live Trace page gains an
+  "Anomaly stop factor" control with a red-outlined flagged token and a
+  status callout naming entropy vs baseline. With `anomaly_pause` on,
+  the stream pauses at the anomaly instead of stopping: the Live Trace
+  page shows a Resume button that releases the generator via
+  `POST /api/stream/resume` (per-run `stream_id`; stopping while paused
+  releases it first), and generation continues from the flagged token.
+  Chat and graph pages carry the same factor control in stop mode (no
+  pause there); on the graph page the flagged fork token is ringed on
+  the canvas and outlined in the trace strip.
+- **Repetition-loop stop (pattern watcher).** Optional `loop_ngram`
+  (1–16) + `loop_repeats` (2–20, default 3; setting either activates
+  with the other's default) halts a transformers stream when the last
+  generated tokens are the same n-gram repeated consecutively: the
+  token is flagged `loop`, a `loop` record names the pattern, and the
+  run ends with stop=`loop`. Anomaly takes precedence on a shared
+  token. The llama.cpp backend refuses it (token-level pattern access).
+- **Fork prefixes are validated, not silently shortened.** Chat, graph
+  trace, and MCP forks previously dropped kept tokens lacking integer ids,
+  which misaligns ids against prefix text. They now refuse with an error.
+  MCP `fork_thought` also includes the forced token's own text in
+  `prefix_text` (recovered from the trace) so phase tracking sees it.
+
+### Changed
+
+- **No-op treatments no longer count as applied.** Advisory prescriptions
+  and already-healthy spectral checks reported success without changing any
+  tensor; they inflated the applied count and could trigger a vacuous
+  `--save`. `TreatmentResult.changed` now records whether the tensor
+  actually differs from its backup, `treat` prints `NO-OP` for them, and
+  only real changes count toward applied/save/validation.
+- **`diagnose()` performance.** Detectors and collectors now share per-tensor
+  statistics through a `_cached_stat` memo in the diagnose context (per-element
+  norm in both expression variants, float mean), so identical full-tensor
+  reductions run once per tensor instead of once per detector. `detect_all`
+  also hoists its tensor-eligibility filter out of the per-detector loop.
+  Findings are unchanged; `diagnose()` on a synthetic 194M-parameter
+  checkpoint dropped from ~54-64s to ~44-47s (full suite: 863 passed,
+  3 skipped).
+- **CI single-exam optimization.** The GitHub Action runs `exam` once and
+  reuses the score for the threshold gate and the `health-score` output.
+- **HF trace.** The live trace computes logits only for the final position
+  (`logits_to_keep=1`) in a single forward pass, with no extra forward step.
+
+### Fixed
+
+- **`mcp` extra capped below 2.** mcp 2.x renamed `FastMCP`, breaking
+  `mcp_server` import on a fresh install of the unbounded `mcp>=1.0` spec.
+- **MCP introspect fork wrapper passes `close_thinking`.** The ephemeral
+  wrapper used in introspect mode lacked the new parameter, so
+  `fork_thought(close_thinking=True)` errored there.
+- **Static rollback covers a failed before-test.** When `treat --test`
+  could not measure the before state but measured the after state, neither
+  rollback gate ran and a regressed treatment could be saved. The static
+  health gate now also applies when there is no measured baseline.
+- **`activation-repair` validates before saving.** It re-audits the repaired
+  model and rolls back (saving nothing) when the destructive-layer count
+  grows; it also no longer saves an unchanged checkpoint when no layer
+  matched the repair. `--no-rollback` overrides, mirroring `treat`.
+- **Graft never merges across shapes.** Same-key tensors with different
+  shapes/dtypes (different architectures) previously competed on score and
+  the winner's shape landed in the merged checkpoint. Only tensors matching
+  the first checkpoint's shape/dtype per key can compete now; module-level
+  grafting requires a whole matching group or falls back per-key. Skips are
+  counted as `shape_mismatched_skipped` in the manifest summary.
+- **Distillation repair always restores freeze state.** If training raised,
+  dead-module parameters stayed frozen and everything else stayed frozen
+  too; the old cleanup also un-froze parameters the caller had deliberately
+  frozen. `distill_repair` now restores the caller's `requires_grad` flags
+  in a `finally`, stays in eval mode to match teacher capture, and restores
+  the freshly-reset weights if training diverges to a non-finite loss
+  instead of returning NaNs.
+- **Spectral rank selection is device-safe; SVD failures are reported.**
+  Effective-rank computation no longer mixes a CPU scalar tensor into
+  `searchsorted` over possibly-CUDA singular values, and a failed SVD
+  (e.g. a NaN tensor) is reported as such instead of "already
+  well-conditioned". The no-op `changed` comparison is also NaN-aware
+  (`torch.equal` marks any NaN-containing tensor as changed).
+- **`activation_cmd.main()` dispatch is robust.** It previously sniffed
+  `sys.argv[0]` for "repair", which only worked via cli.py's argv rewrite;
+  a direct call with the subcommand in argv[1] ran the audit (or fed the
+  subcommand to argparse as the model path). Both forms now dispatch and
+  strip correctly.
+- **Calibration loading validates its inputs.** Negative token ids in `.pt`
+  calibration files now raise instead of crashing later in an embedding
+  lookup, empty samples are skipped (they would reach the model as
+  zero-length sequences), and malformed `.jsonl` lines report
+  `path:lineno` instead of a raw JSONDecodeError/AttributeError.
+- **`spectral --save` works; save counts are truthful.**
+  `spectral_cmd` called `save_state_dict(state_dict, args.save)` — missing
+  the output-path argument, so `--repair --save` crashed with TypeError
+  whenever anything was denoised. And `save_state_dict`'s return value
+  counted every tensor in the dict on most paths, not tensors actually
+  changed; it now counts only tensors differing from the original
+  (NaN-aware), and refuses to overwrite the source checkpoint in place.
+- **MCP `treat_checkpoint` rolls back on regression.** It applied treatments
+  and saved unconditionally, unlike CLI `treat`: a net health-score
+  regression now rolls every applied treatment back, saves nothing, and
+  reports `rolled_back`/`rollback_reason`. Its `applied_count` also counts
+  only treatments that actually changed a tensor, and a run with no changes
+  no longer writes a copy.
+- **CLI validation errors exit cleanly.** `cli.main()` wraps dispatch so a
+  `ValueError` (bad path, in-place overwrite refusal, invalid settings)
+  prints `model-clinic: error: ...` and exits 1 instead of a traceback.
+- **`model-diff` handles NaN tensors truthfully.** Identical NaN-containing
+  tensors previously reported NaN distances and counted as changed (and
+  poisoned sorting/module drift); they now detect exact NaN-aware equality
+  and report frozen with zero distances. Changed/frozen counts are tallied
+  during the scan (the old derived count broke under `--top`), NaN sort
+  keys go last instead of destabilizing order, and `--export` writes strict
+  JSON (non-finite values become strings, `allow_nan=False`).
+- **`compare` no longer misses NaN-involving changes.** A NaN→finite (or
+  finite→NaN) edit computed a NaN delta norm and counted as unmodified;
+  such changes are now detected by exact NaN-aware equality, reported with
+  an infinite-delta sentinel, excluded from the average delta, and emitted
+  as strict JSON in both `--json` and `--export`.
+- **`diagnose()` handles sparse tensors.** Sparse weights crashed
+  detectors (`norm_sparse` with a dim argument); diagnose now analyzes
+  their dense equivalents without mutating the caller's dict, and
+  `apply_treatment` refuses sparse tensors with a clear message instead of
+  failing opaquely mid-mutation.
+- **MRI tool/report surface SVD failures honestly.** `_layer_to_dict`
+  dropped the `svd_failed` flag and emitted `round(NaN)` JSON tokens; it
+  now reports null metrics and exports strict JSON. The report heatmap
+  clamps unknown utilization to grey "n/a (SVD failed)" instead of
+  alarming red.
+- **`xray` survives empty and NaN tensors.** `param_stats` crashed on
+  zero-element tensors (`min()` on empty), and NaN stats poisoned sorting
+  and produced invalid JSON exports. Empty tensors now report null stats
+  and print as `(empty)`, NaN/None sort keys go last, and `--export` writes
+  strict JSON.
+- **Neurons/attention/logit-lens tools handle empty and non-finite input.**
+  Empty activations crashed or produced NaN stats, NaN values won top-k/
+  argsort rankings and leaked into exports, `top_k` larger than the
+  vocabulary crashed, single-token attention misreported maximal focus as
+  diffuse, and short-sequence recent-attention was a hardcoded 1.0. All now
+  report nulls honestly, exclude non-finite values from rankings, measure
+  instead of fabricating, and export strict JSON.
+- **HTML report survives NaN/Inf checkpoints.** Histograms crashed on
+  non-finite values (`int(NaN)`), norm bars emitted `width="nan"`, gauges
+  showed NaN as a full 100, and category bars emitted `nan%`/`inf%` widths.
+  Charts now sanitize non-finite scores/values at the data source (raw
+  values remain in title text).
+- **Synthetic presets now trigger what they claim.** `heavy-tails` fired
+  only intermittently (its kurtosis sat exactly on the detector threshold;
+  it now derives outlier density from `kurtosis_target`, default 3000), and
+  `everything-broken`'s all-zero corruption zeroed an already-zero bias —
+  it now zeroes a weight matrix. Preset→condition mapping is covered by
+  tests for all presets.
+- **Health score, badge, and GitHub Action hardening.** Unknown/NaN
+  severities could score a broken model 90/A or 100; NaN/Inf scores crashed
+  bars/grades/prints or rendered verbatim in badges; badge label/grade were
+  unescaped (XML injection) and model-card fields allowed markdown
+  injection; the Action gate failed OPEN on NaN scores (publishing
+  `health_score=nan`) and tracebacked on missing env vars. Scores are now
+  clamped/validated, strings escaped, and the gate fails closed.
+- **Step page and model picker tolerate missing/NaN data.** Null tokens,
+  missing layer/head/context fields, and non-finite metrics rendered
+  `NaN%`/`Infinity` or crashed; empty candidate lists crashed `advance()`.
+  Both pages now normalize payloads, clamp metres, and disable controls
+  that cannot run.
+- **Token graph and checkpoint editing validate inputs.** Negative token
+  ids silently edited the last embedding row, bogus tables silently used
+  output weights, non-finite rows broke strict JSON, malformed `#id`
+  queries crashed cryptically, and the graph `show` path could emit
+  `allow_nan` JSON. Ids/tables/limits/vectors are now validated before any
+  mutation.
+- **Integrations and HF callback survive broken optional deps.** A wandb/
+  mlflow install raising non-ImportError, `log_every=0`, `findings=None`,
+  or NaN health metrics could crash training; the HF callback crashed when
+  the model was absent at train-begin and broke on transformers 5.x
+  callback kwargs. Imports are broadly guarded, NaN metrics are dropped
+  before logging, freeze/log state is defensive, and the monitor is created
+  lazily when a model appears.
+- **Profiles and references are mutation-proof.** Registry/profile/
+  reference results are deep copies (caller mutation previously polluted
+  singletons), names are case/whitespace-insensitive, unhashable or
+  malformed definitions fail fast with clear errors instead of leaking
+  TypeErrors or silently scoring wrong, and corrupted reference entries
+  are skipped instead of KeyErroring.
+- **Plugin loading is failure-isolated.** A crashing entry-point discovery
+  or a plugin raising (including SystemExit) previously broke diagnose and
+  blocked remaining plugins; partial registrations could overwrite built-in
+  detectors. Discovery/loading now warn and continue, failed plugins roll
+  back their registrations, duplicates are skipped, and plugin scaffolding
+  validates names (no traversal), never truncates existing files, and
+  cleans up only its own just-created tree on failure.
+- **Model switching never leaves half-state.** A failed llama/HF switch
+  previously released the working server or left phantom jobs/forwards;
+  failed starts now stop everything they spawned and restore the previous
+  model fields, malformed remote cache/catalog payloads degrade to
+  filtered results, stale refresh results from a previous ssh host are
+  dropped, and failed settings saves roll back in-memory state.
+- **Autopsy and prune suggestions stop lying on non-finite input.**
+  All-Inf tensors slipped through SVD as "prune 90%, low risk"
+  (rank_utilization now null for non-finite input), rank-1 matrices were
+  conflated with rank-0, sparse/meta tensors crashed helpers, severity
+  ranking was lexicographic (WARN+INFO ranked as INFO), and JSON exports
+  emitted bare NaN/Infinity. Counts now rank ERROR<WARN<INFO, zero-row
+  pairs count as identical, and exports are strict JSON.
+- **Ablation and embedding neighbors validate ids and vectors.** Negative
+  layer indices silently wrapped, NaN neurons ranked first (torch sorts
+  NaN first descending), negative `top_n` selected nearly everything,
+  empty prompts crashed, failed ablations leaked hooks, OOB/negative/
+  reversed embedding read spans wrapped or crashed, and NaN neighbor
+  scores propagated to the UI. All entry points now validate before
+  mutating and sanitize scores to finite values.
+- **`report` can no longer destroy its input, dashboard port handling is
+  honest.** `report ckpt.pt -o ckpt.pt` overwrote the checkpoint with HTML
+  (output path now validated against input/dir/parent before loading);
+  `--port 99999` tracebacked, `--port 0` advertised `localhost:0`, empty
+  reports served blank 200s, and failed generations leaked temp files.
+  Ports are range-validated, the bound port is advertised, errors are
+  clean exits, and cleanup is guaranteed.
+- **Model catalog scanning survives corrupt caches and hostile trees.**
+  Malformed scan-cache/settings JSON, non-dict configs, oversized files,
+  deep Ollama manifests, digest path traversal (`../../`), symlink loops,
+  and huge directories could crash or hang the whole scan. Loading is now
+  size-capped and shape-validated with per-entry/per-folder isolation.
+- **Workspace HTTP errors no longer leak local paths.** Error responses
+  returned raw exception text including filesystem paths and credentials;
+  they are now sanitized (`<path>` redaction, strerror-only for OSError,
+  internal errors generic 500s with server-side logs), auth failures
+  return JSON 403, unknown routes 404, Content-Length parsing is strict,
+  and unhashable `kind`/`revision` inputs fail cleanly instead of crashing.
+- **Llama trace parsing survives malformed servers.** Non-dict `/props`,
+  invalid `n_ctx`, unhashable model paths, non-dict tokenize/entry or
+  completion payloads, and out-of-range byte pieces crashed connect/tokenize
+  or poisoned caches; plain-text HTTP error bodies were discarded. Payloads
+  are now validated before any state mutation (no partial prompt cache),
+  error explanations never raise, thinking-level probing is bounded, and
+  prompt-id handling rejects strings/dicts/bad ids cleanly.
+- **`validate` verdicts are honest on empty/metadata/quantized tensors.**
+  Empty, metadata-only, and TensorRT-metadata checkpoints could pass with
+  "0 tensors"; quantized/meta tensors crashed integrity checks; size
+  accounting undercounted complex/float8 dtypes. Uninspectable float
+  tensors now FAIL as "could not check finiteness", and size uses
+  `element_size()`. Validation verdicts also treat NaN PPL/health as
+  no-evidence/inconclusive instead of silently improving, and emit
+  strict-JSON-safe reports.
+- **MRI placeholders are labelled, not plausible-looking.** Empty, 1-D,
+  0-dim, and NaN/Inf layers crashed or produced 0.0-filled metrics
+  indistinguishable from a real zero matrix, and failed layers dragged
+  summary aggregates. SVD failures now return NaN metrics with
+  `svd_failed` set, summaries exclude failed layers (`n_svd_failed`),
+  and zero-matrix ratios no longer report `inf`.
+- **Surgery ops validate before mutating.** Negative neuron/head indices
+  silently wrapped or no-opped, head slices on indivisible shapes made
+  rows unreachable, NaN/inf factors poisoned weights, inverted clamps
+  silently set everything to max, non-float targets truncated or crashed
+  opaquely, and unknown reset methods reported success doing nothing.
+  All ops now reject bad indices/parameters/targets before touching
+  weights, and interactive undo history records only successful ops.
+- **README accuracy.** Documented the five previously-undocumented
+  console scripts and corrected the Layer stepper context-cap claim (no
+  192-token/80-pass caps exist; bounds come from the model's max position
+  embeddings or the llama.cpp server), with tests tying README claims to
+  CLI routing, scripts, and flags.
+- **HF auto-detect validation gate.** Auto-detected Hugging Face models pass
+  the same model-weights validation as checkpoint files on load and diagnose.
+- **Zero-model-weight checkpoints rejected.** `diagnose()` and
+  `load_state_dict()` raise when a checkpoint contains no model weights, so
+  metadata-only tensors no longer produce a vacuous report.
+- **GitHub Action inputs via env.** `action.yml` passes inputs through
+  environment variables read by `_action.py` instead of interpolating them
+  into bash.
+- **Safetensors-format treatment export.** `treat --save <path>.safetensors`
+  writes safetensors format, preserving source file metadata.
+- **Unicode preserved across streamed token boundaries.** Streamed tokens use
+  an incremental UTF-8 decoder (with decoder-context retention for Hugging
+  Face streams) so characters split across tokens survive intact.
+- **`autopsy` / `prune-suggest --json` status lines moved to stderr.** In JSON
+  mode, loading/status lines go to stderr so stdout stays parseable JSON.
+
 ## [0.4.2] - 2026-05-26
 
 ### Added

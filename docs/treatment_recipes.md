@@ -270,13 +270,15 @@ from model_clinic import load_state_dict, diagnose, prescribe, apply_treatment, 
 state_dict, _ = load_state_dict("checkpoint.pt")
 findings = diagnose(state_dict)
 
-dup_findings = [f for f in findings if f.condition in ("identical_rows", "token_collapse")]
+# identical_rows has an automated fix (perturb). token_collapse is
+# advisory-only in the registry — no automated treatment exists for it.
+dup_findings = [f for f in findings if f.condition == "identical_rows"]
 rxs = prescribe(dup_findings, conservative=True)
 for rx in rxs:
     result = apply_treatment(state_dict, rx)
     print(f"{'OK' if result.success else 'FAIL'}: {result.description}")
 
-save_state_dict(state_dict, "fixed.pt")
+save_state_dict(state_dict, "checkpoint.pt", "fixed.pt")
 ```
 
 **Verify**:
@@ -285,7 +287,10 @@ model-clinic exam fixed.pt --conditions identical_rows,token_collapse
 ```
 
 **Note**: Small noise perturbation is reversible in spirit but cannot be undone
-exactly. Always save the original before applying.
+exactly. Always save the original before applying. `token_collapse` findings
+shown above are advisory-only (no automated fix); treating `identical_rows`
+addresses the duplicate-row pairs, and a remaining `token_collapse` finding
+means the embedding rows still need a manual fix (retrain or re-merge).
 
 ---
 

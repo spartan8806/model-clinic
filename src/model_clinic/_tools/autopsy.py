@@ -8,6 +8,8 @@ Usage:
 
 import argparse
 import json
+import math
+import numbers
 import sys
 from collections import defaultdict
 
@@ -22,30 +24,10 @@ _CAT_LABEL = {
     "activations": "Activations",
 }
 
-# Which conditions map to which category (mirrors _health_score.py)
-_CATEGORY_MAP = {
-    "weights": {
-        "dead_neurons", "vanishing_norm", "exploding_norm",
-        "heavy_tails", "saturated_weights", "identical_rows",
-        "weight_corruption", "head_redundancy",
-        "moe_router_collapse", "lora_merge_artifacts",
-        "quantization_degradation", "model_aging",
-        "causal_outlier", "layer_isolation",
-    },
-    "stability": {
-        "nan_inf", "norm_drift", "stuck_gate_closed", "stuck_gate_open",
-        "positional_encoding_issues",
-        "gradient_noise", "representation_drift",
-    },
-    "output": {
-        "generation_collapse", "low_coherence", "low_entropy",
-        "response_uniformity", "token_collapse",
-    },
-    "activations": {
-        "activation_nan", "activation_inf", "activation_explosion",
-        "activation_collapse", "residual_explosion", "residual_collapse",
-    },
-}
+# Which conditions map to which category: imported from _health_score so
+# autopsy can never drift from the core scoring categories again.
+from model_clinic._health_score import CATEGORY_MAP as _CATEGORY_MAP
+from model_clinic._health_score import _categorize
 
 # Conditions that have an automatic fix available (action is not "advisory")
 _AUTO_FIXABLE = {
@@ -62,11 +44,47 @@ _AUTO_FIXABLE = {
 }
 
 
-def _categorize(condition):
-    for cat, conds in _CATEGORY_MAP.items():
-        if condition in conds:
-            return cat
-    return "weights"
+
+
+
+_SEVERITY_ORDER = {"ERROR": 0, "WARN": 1, "INFO": 2}
+
+
+def _worst_severity(findings):
+    """Worst severity in a group by rank (ERROR < WARN < INFO).
+
+    Lexicographic min() is wrong here: "INFO" < "WARN" alphabetically,
+    so a WARN+INFO group would report INFO and rank below pure-INFO groups
+    only by count.
+    """
+    return min(findings, key=lambda f: _SEVERITY_ORDER.get(f.severity, 2)).severity
+
+
+def _json_safe(value):
+    """Recursively replace non-finite floats (NaN/Infinity) with strings,
+    so exports stay valid JSON for strict parsers."""
+    if isinstance(value, float):
+        if math.isnan(value):
+            return "NaN"
+        if math.isinf(value):
+            return "Infinity" if value > 0 else "-Infinity"
+        return value
+    if isinstance(value, dict):
+        return {k: _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    return value
+
+
+def _fmt_num(value, spec):
+    """Format a real number, or "?" when missing/None/non-numeric.
+
+    Finding details come from detectors; a missing key must not crash
+    the report via ``f"{'?' :.3f}"``.
+    """
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        return "?"
+    return format(float(value), spec)
 
 
 def _infer_cause_of_death(findings):
@@ -85,7 +103,7 @@ def _infer_cause_of_death(findings):
     ranked = sorted(
         by_condition.items(),
         key=lambda kv: (
-            severity_order.get(min(f.severity for f in kv[1]), 2),
+            _SEVERITY_ORDER.get(_worst_severity(kv[1]), 2),
             -len(kv[1]),
         ),
     )
@@ -146,26 +164,29 @@ def _forensics_tensors(findings, state_dict, top_n=5):
 
 def _format_forensic_detail(f, tensor):
     """Format a one-line forensic detail string for a finding."""
-    d = f.details
+    d = f.details if isinstance(f.details, dict) else {}
     c = f.condition
     if c == "nan_inf":
         positions = ""
         if isinstance(tensor, torch.Tensor):
-            nan_mask = torch.isnan(tensor)
-            if nan_mask.any():
-                idx = nan_mask.nonzero(as_tuple=False)[:3]
-                positions = " at positions " + ", ".join(str(tuple(i.tolist())) for i in idx)
+            try:
+                nan_mask = torch.isnan(tensor)
+                if nan_mask.any():
+                    idx = nan_mask.nonzero(as_tuple=False)[:3]
+                    positions = " at positions " + ", ".join(str(tuple(i.tolist())) for i in idx)
+            except Exception:
+                positions = ""
         return f"{d.get('nan_count', 0)} NaN / {d.get('inf_count', 0)} Inf values{positions}"
     if c == "exploding_norm":
-        return f"per-elem norm: {d.get('per_elem_norm', '?'):.3f} (healthy: <10.0)"
+        return f"per-elem norm: {_fmt_num(d.get('per_elem_norm'), '.3f')} (healthy: <10.0)"
     if c == "dead_neurons":
-        return f"{d.get('dead_count', '?')}/{d.get('total', '?')} dead {d.get('dim', '')} ({d.get('pct', 0):.1%})"
+        return f"{d.get('dead_count', '?')}/{d.get('total', '?')} dead {d.get('dim', '')} ({_fmt_num(d.get('pct'), '.1%')})"
     if c == "weight_corruption":
         return f"reason: {d.get('reason', '?')}"
     if c == "vanishing_norm":
-        return f"per-elem norm: {d.get('per_elem_norm', '?'):.2e}"
+        return f"per-elem norm: {_fmt_num(d.get('per_elem_norm'), '.2e')}"
     if c == "norm_drift":
-        return f"norm weight mean: {d.get('mean', '?'):.3f} (expected ~1.0)"
+        return f"norm weight mean: {_fmt_num(d.get('mean'), '.3f')} (expected ~1.0)"
     return str(d)[:80]
 
 
@@ -273,13 +294,13 @@ def autopsy(state_dict, score_threshold=50):
         "health": health,
         "primary_cause": (
             {"condition": primary[0], "count": len(primary[1]),
-             "severity": min(f.severity for f in primary[1]),
+             "severity": _worst_severity(primary[1]),
              "detail": _format_forensic_detail(primary[1][0], None)}
             if primary else None
         ),
         "secondary_cause": (
             {"condition": secondary[0], "count": len(secondary[1]),
-             "severity": min(f.severity for f in secondary[1]),
+             "severity": _worst_severity(secondary[1]),
              "detail": _format_forensic_detail(secondary[1][0], None)}
             if secondary else None
         ),
@@ -307,13 +328,13 @@ def _print_autopsy(result, model_path):
 
     # Cause of death
     print()
-    print("CAUSE OF DEATH (most likely):")
-    if result["primary_cause"]:
+    print(f"CAUSE OF DEATH (most likely):")
+    if result.get("primary_cause"):
         p = result["primary_cause"]
         print(f"  Primary:   {p['condition']} -- {p['count']} instance(s)")
     else:
         print("  Primary:   (no dominant cause identified)")
-    if result["secondary_cause"]:
+    if result.get("secondary_cause"):
         s = result["secondary_cause"]
         print(f"  Secondary: {s['condition']} -- {s['count']} instance(s)")
 
@@ -321,10 +342,11 @@ def _print_autopsy(result, model_path):
     print()
     print("DAMAGE ASSESSMENT:")
     cat_order = ["weights", "stability", "output"]
+    damage = result.get("damage", {})
     for cat in cat_order:
-        if cat not in result["damage"]:
+        if cat not in damage:
             continue
-        d = result["damage"][cat]
+        d = damage[cat]
         status = d["status"]
         count = d["count"]
         label = _CAT_LABEL.get(cat, cat)
@@ -332,21 +354,21 @@ def _print_autopsy(result, model_path):
 
     # Salvageable
     print()
-    print(f"SALVAGEABLE? {result['salvageable']}")
-    if result["auto_fixable"] > 0 or result["total_findings"] > 0:
-        auto = result["auto_fixable"]
-        total = result["total_findings"]
+    print(f"SALVAGEABLE? {result.get('salvageable', 'N/A')}")
+    if result.get("auto_fixable", 0) > 0 or result.get("total_findings", 0) > 0:
+        auto = result.get("auto_fixable", 0)
+        total = result.get("total_findings", 0)
         print(f"  Conservative treatment: {auto}/{total} fixable automatically")
 
     # Recovery plan
-    if result["recovery_plan"]:
+    if result.get("recovery_plan"):
         print()
         print("RECOVERY PLAN:")
         for i, step in enumerate(result["recovery_plan"], 1):
             print(f"  {i}. {step}")
 
     # Forensics
-    if result["forensics"]:
+    if result.get("forensics"):
         print()
         print(f"FORENSICS -- top {len(result['forensics'])} most damaged tensors:")
         for item in result["forensics"]:
@@ -373,15 +395,25 @@ def main():
                         help="Export JSON report to this path")
     args = parser.parse_args()
 
-    from model_clinic._loader import load_state_dict, build_meta
+    from model_clinic._loader import load_state_dict
 
-    print(f"Loading: {args.model}")
+    status = sys.stderr if args.json else sys.stdout
+    print(f"Loading: {args.model}", file=status)
     state_dict, meta_dict = load_state_dict(args.model, hf=args.hf)
-    print(f"Loaded {len(state_dict)} tensors")
+    print(f"Loaded {len(state_dict)} tensors", file=status)
 
     result = autopsy(state_dict, score_threshold=args.threshold)
 
     if result["redirect"]:
+        if args.json or args.export:
+            summary = {"model": args.model, "score": result["score"], "grade": result["grade"],
+                       "redirect": True, "threshold": args.threshold}
+            if args.export:
+                with open(args.export, "w", encoding="utf-8") as fh:
+                    json.dump(_json_safe(summary), fh, indent=2, default=str, allow_nan=False)
+            if args.json:
+                print(json.dumps(_json_safe(summary), indent=2, default=str, allow_nan=False))
+                return
         print(
             f"\nModel scores {result['score']}/100 ({result['grade']}) -- "
             f"above autopsy threshold ({args.threshold})."
@@ -389,7 +421,8 @@ def main():
         print("Use 'model-clinic exam' for standard diagnosis.")
         return
 
-    if args.json:
+    out = None
+    if args.json or args.export:
         out = {
             "model": args.model,
             "score": result["score"],
@@ -405,36 +438,20 @@ def main():
                 {k: v for k, v in item.items() if k != "score"}
                 for item in result["forensics"]
             ],
-            "findings": [
-                {"condition": f.condition, "severity": f.severity,
-                 "param": f.param_name, "details": f.details}
-                for f in result["findings"]
-            ],
         }
-        print(json.dumps(out, indent=2, default=str))
+    if args.json:
+        print(json.dumps(_json_safe({**out, "findings": [
+            {"condition": f.condition, "severity": f.severity,
+             "param": f.param_name, "details": f.details}
+            for f in result["findings"]
+        ]}), indent=2, default=str, allow_nan=False))
     else:
         _print_autopsy(result, args.model)
 
     if args.export:
-        out = {
-            "model": args.model,
-            "score": result["score"],
-            "grade": result["grade"],
-            "total_findings": result["total_findings"],
-            "auto_fixable": result["auto_fixable"],
-            "salvageable": result["salvageable"],
-            "primary_cause": result["primary_cause"],
-            "secondary_cause": result["secondary_cause"],
-            "damage": result["damage"],
-            "recovery_plan": result["recovery_plan"],
-            "forensics": [
-                {k: v for k, v in item.items() if k != "score"}
-                for item in result["forensics"]
-            ],
-        }
         with open(args.export, "w") as fh:
-            json.dump(out, fh, indent=2, default=str)
-        print(f"Exported to {args.export}")
+            json.dump(_json_safe(out), fh, indent=2, default=str, allow_nan=False)
+        print(f"Exported to {args.export}", file=status)
 
 
 if __name__ == "__main__":

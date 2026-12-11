@@ -42,6 +42,24 @@ def _make_sick_sd():
 
 class TestCompareModels:
 
+    def test_nan_to_finite_change_is_modified(self):
+        before = _make_healthy_sd()
+        after = _make_healthy_sd()
+        before["final_norm.weight"] = torch.full((64,), float("nan"))
+        result = compare_models(before, {}, after, {})
+        names = [d["name"] for d in result["param_changes"]["details"]]
+        assert "final_norm.weight" in names
+        # Non-finite deltas stay out of the average but remain strict-JSON safe.
+        assert result["param_changes"]["avg_delta_norm"] == 0.0
+        from model_clinic._tools.diff import _json_safe
+        json.dumps(_json_safe(result), allow_nan=False)
+
+    def test_identical_nan_tensors_unmodified(self):
+        sd = _make_healthy_sd()
+        sd["final_norm.weight"] = torch.full((64,), float("nan"))
+        result = compare_models(sd, {}, sd, {})
+        assert result["param_changes"]["modified_count"] == 0
+
     def test_identical_models_no_delta(self):
         sd = _make_healthy_sd()
         result = compare_models(sd, {}, sd, {})

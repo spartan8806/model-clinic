@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="workspace-key" content="WORKSPACE_KEY">
+  <title>Model Clinic — Layer Stepper</title>
+  <link rel="stylesheet" href="/common.css">
+  <link rel="stylesheet" href="/graph.css">
+  <link rel="stylesheet" href="/step.css">
+  <link rel="stylesheet" href="/models.css">
+  <script defer src="/common.js"></script>
+  <script defer src="/models.js"></script>
+  <script defer src="/step.js"></script>
+</head>
+<body class="trace-app">
+<header class="trace-header workspace-top">
+  <a class="brand" href="/"><span class="logo" aria-hidden="true">◈</span><div>Model Clinic<small>Layer Stepper</small></div></a>
+  <nav class="workspace-nav" aria-label="Workspaces"><a href="/">Embedding graph</a><a href="/trace">Live trace</a><a href="/step" aria-current="page">Layer stepper</a><a href="/chat">Long chats</a></nav>
+  <div id="model-display" class="model-display" hidden>Checking checkpoint…</div>
+  <div id="model-menu"></div>
+</header>
+
+<main class="trace-layout">
+  <aside class="trace-left">
+    <section class="setup">
+      <h2>Run settings</h2>
+      <form id="trace-form">
+        <div id="active-model-card" class="model-card">
+          <div class="model-card-head">
+            <span class="model-card-label">Active model</span>
+            <button class="button" id="choose-model-btn" type="button">Choose model…</button>
+          </div>
+          <div id="active-model-name" class="model-card-name">No model selected</div>
+          <div id="active-model-meta" class="model-card-meta">Pick a model locally or on the configured SSH host to start</div>
+        </div>
+        <label id="runtime-label" for="runtime" hidden>Runtime</label>
+        <select id="runtime" hidden>
+          <option value="transformers">Hugging Face · Layers and attention</option>
+          <option value="llama">Loaded llama.cpp model</option>
+        </select>
+        <p class="runtime-capability" id="runtime-capability"></p>
+        <details id="model-options">
+          <summary>Manual HF path / ID</summary>
+          <input id="trace-model" aria-label="Checkpoint folder or Hugging Face model ID" placeholder="Model ID or checkpoint folder">
+        </details>
+        <label for="prompt">Prompt</label>
+        <textarea id="prompt" required rows="4" placeholder="Name one planet."></textarea>
+        <label for="prompt-mode">Prompt format</label>
+        <select id="prompt-mode"><option value="chat">Chat template</option><option value="raw">Raw text</option></select>
+        <button class="button primary" id="start" type="submit">Start trace</button>
+      </form>
+    </section>
+    <section class="branch-panel">
+      <h2>Branch history</h2>
+      <p id="branch-guide">Choose a candidate token to start a branch.</p>
+      <div id="branches" class="branch-list" aria-label="Trace history"></div>
+    </section>
+  </aside>
+
+  <section class="trace-center">
+    <div class="trace-heading">
+      <div><h1>Layer stepper</h1><p id="pass-meta">The model’s measured computation for one next-token prediction.</p></div>
+      <div class="trace-actions">
+        <button class="button" id="step" disabled>Step</button>
+        <label class="run-count" for="run-count">Run <input id="run-count" type="number" min="1" value="32" aria-label="Tokens to run"> tokens</label>
+        <button class="button primary" id="run" disabled title="Take the top choice repeatedly until this many tokens or an end token">Run</button>
+        <button class="button" id="pause" hidden>Pause</button>
+      </div>
+    </div>
+    <div id="live-pass" class="live-pass" hidden>
+      <div class="section-title"><h2>Live decoder pass</h2><span id="live-count"></span></div>
+      <div id="live-layers" class="live-layers" aria-hidden="true"></div>
+    </div>
+    <div id="trace-empty" class="trace-empty">
+      <div class="trace-empty-mark" aria-hidden="true">⌁</div>
+      <h3>Inspect a single prediction</h3>
+      <p>Run a prompt to see the active decoder blocks and attention weights. Pick a next token to continue from that point.</p>
+      <button class="button" id="example-prompt" type="button">Try an example</button>
+    </div>
+    <div id="trace-result" class="trace-result" hidden>
+      <section class="context-panel" aria-label="Context">
+        <div class="section-title"><h2>Context</h2><span id="context-count"></span></div>
+        <div id="context-tokens" class="token-strip"></div>
+        <p id="completion" class="completion" hidden></p>
+      </section>
+      <section id="flow-panel" class="flow-panel" aria-label="Measured decoder activity">
+        <div class="section-title"><h2>Decoder flow</h2><button class="button replay" id="replay" type="button">Replay blocks</button></div>
+        <div class="flow-end">Embedding and position input</div>
+        <div id="layer-network" class="layer-network">
+          <canvas id="flow-lines" aria-hidden="true"></canvas>
+          <div id="layers" class="layer-grid"></div>
+        </div>
+        <div class="flow-end">Final normalization → vocabulary logits</div>
+      </section>
+      <section id="attention-panel" class="attention-panel" aria-label="Attention weights">
+        <div class="section-title"><h2 id="attention-title">Attention</h2><select id="head" aria-label="Attention head"></select></div>
+        <div id="measurements" class="measurements"></div>
+        <div id="attention-targets" class="attention-targets"></div>
+        <p id="attention-note" class="trace-note"></p>
+      </section>
+      <p id="runtime-note" class="trace-note" hidden></p>
+    </div>
+  </section>
+
+  <aside class="trace-right">
+    <div class="section-title"><h2>Next-token choices</h2></div>
+    <p class="trace-note">Step takes the top-ranked token. Click another candidate to follow that branch.</p>
+    <div id="candidates" class="candidate-list"></div>
+    <p id="probability-note" class="trace-note"></p>
+  </aside>
+</main>
+
+<footer><span id="indicator"></span><span id="status" role="status">Checking checkpoint…</span></footer>
+</body>
+</html>

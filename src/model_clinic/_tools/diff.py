@@ -9,12 +9,33 @@ Usage:
 
 import argparse
 import json
+import math
 from collections import defaultdict
 
 import torch
 import torch.nn.functional as F
 
 from model_clinic._loader import load_state_dict
+
+
+def _finite_or_none(value):
+    return value if math.isfinite(value) else None
+
+
+def _json_safe(value):
+    """Recursively replace non-finite floats (NaN/Infinity) with strings,
+    so exports stay valid JSON for strict parsers."""
+    if isinstance(value, float):
+        if math.isnan(value):
+            return "NaN"
+        if math.isinf(value):
+            return "Infinity" if value > 0 else "-Infinity"
+        return value
+    if isinstance(value, dict):
+        return {k: _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    return value
 
 
 def compute_diff(name, a, b):
@@ -31,23 +52,36 @@ def compute_diff(name, a, b):
     b_f = b.float().flatten()
     delta = b_f - a_f
 
+    # Exact equality, NaN-aware: identical NaN-containing tensors must not
+    # report NaN distances and masquerade as changed.
+    identical = bool(torch.allclose(a_f, b_f, rtol=0, atol=0, equal_nan=True))
+    if identical:
+        l2 = l1 = max_change = relative = 0.0
+        cosine = 1.0
+    else:
+        l2 = delta.norm().item()
+        l1 = delta.abs().mean().item() if a.numel() else 0.0
+        max_change = delta.abs().max().item() if a.numel() else 0.0
+        relative = (delta.norm() / max(a_f.norm(), 1e-8)).item()
+        cosine = F.cosine_similarity(a_f.unsqueeze(0), b_f.unsqueeze(0)).item() \
+            if a.numel() > 1 else 1.0
+
     result = {
         "name": name,
         "status": "changed",
         "shape": list(a.shape),
         "numel": a.numel(),
-        "l2_dist": delta.norm().item(),
-        "l1_dist": delta.abs().mean().item(),
-        "max_change": delta.abs().max().item(),
-        "relative_change": (delta.norm() / max(a_f.norm(), 1e-8)).item(),
-        "cosine_sim": F.cosine_similarity(a_f.unsqueeze(0), b_f.unsqueeze(0)).item()
-            if a.numel() > 1 else 1.0,
-        "mean_a": a_f.mean().item(),
-        "mean_b": b_f.mean().item(),
-        "std_a": a_f.std().item() if a.numel() > 1 else 0.0,
-        "std_b": b_f.std().item() if a.numel() > 1 else 0.0,
-        "norm_a": a_f.norm().item(),
-        "norm_b": b_f.norm().item(),
+        "l2_dist": l2,
+        "l1_dist": l1,
+        "max_change": max_change,
+        "relative_change": relative,
+        "cosine_sim": cosine,
+        "mean_a": _finite_or_none(a_f.mean().item()) if a.numel() else None,
+        "mean_b": _finite_or_none(b_f.mean().item()) if a.numel() else None,
+        "std_a": _finite_or_none(a_f.std().item()) if a.numel() > 1 else 0.0,
+        "std_b": _finite_or_none(b_f.std().item()) if a.numel() > 1 else 0.0,
+        "norm_a": _finite_or_none(a_f.norm().item()),
+        "norm_b": _finite_or_none(b_f.norm().item()),
     }
 
     if a.dim() == 0:
@@ -58,7 +92,7 @@ def compute_diff(name, a, b):
             result["sig_a"] = torch.sigmoid(a.float()).item()
             result["sig_b"] = torch.sigmoid(b.float()).item()
 
-    result["is_frozen"] = result["l2_dist"] < 1e-10
+    result["is_frozen"] = identical or result["l2_dist"] < 1e-10
 
     return result
 
@@ -91,6 +125,8 @@ def main():
     diffs = []
     only_a = []
     only_b = []
+    n_frozen = 0
+    n_changed = 0
 
     for name in sorted(all_keys):
         if args.filter and args.filter not in name:
@@ -104,16 +140,26 @@ def main():
             continue
 
         d = compute_diff(name, params_a[name], params_b[name])
+        if d.get("is_frozen"):
+            n_frozen += 1
+        else:
+            n_changed += 1
         if not args.frozen and d.get("is_frozen"):
             continue
         diffs.append(d)
 
+    def _sort_num(value):
+        # NaN/None distances (non-finite tensors) sort last, never crash.
+        if isinstance(value, (int, float)) and value == value:
+            return value
+        return float("inf")
+
     sort_key = {
         "name": lambda d: d["name"],
-        "drift": lambda d: d.get("relative_change", 0),
-        "l2": lambda d: d.get("l2_dist", 0),
-        "cosine": lambda d: 1 - d.get("cosine_sim", 1),
-        "relative": lambda d: d.get("relative_change", 0),
+        "drift": lambda d: _sort_num(d.get("relative_change")),
+        "l2": lambda d: _sort_num(d.get("l2_dist")),
+        "cosine": lambda d: _sort_num(1 - d["cosine_sim"]) if isinstance(d.get("cosine_sim"), (int, float)) else float("inf"),
+        "relative": lambda d: _sort_num(d.get("relative_change")),
     }[args.sort]
 
     diffs.sort(key=sort_key, reverse=(args.sort != "name"))
@@ -121,12 +167,12 @@ def main():
     if args.top:
         diffs = diffs[:args.top]
 
-    changed = [d for d in diffs if not d.get("is_frozen")]
-    frozen = len(all_keys) - len(changed) - len(only_a) - len(only_b)
+    changed = n_changed
+    frozen = n_frozen
 
     print(f"\n{'='*80}")
     print(f"Total params: {len(all_keys):,}")
-    print(f"Changed: {len(changed):,}  |  Frozen: {frozen:,}  |  Only A: {len(only_a)}  |  Only B: {len(only_b)}")
+    print(f"Changed: {changed:,}  |  Frozen: {frozen:,}  |  Only A: {len(only_a)}  |  Only B: {len(only_b)}")
 
     if only_a:
         print(f"\nOnly in A:")
@@ -187,7 +233,7 @@ def main():
             "meta_b": meta_b,
             "summary": {
                 "total": len(all_keys),
-                "changed": len(changed),
+                "changed": changed,
                 "frozen": frozen,
                 "only_a": only_a,
                 "only_b": only_b,
@@ -195,7 +241,7 @@ def main():
             "diffs": diffs,
         }
         with open(args.export, "w") as f:
-            json.dump(export, f, indent=2, default=str)
+            json.dump(_json_safe(export), f, indent=2, default=str, allow_nan=False)
         print(f"\nExported to {args.export}")
 
 

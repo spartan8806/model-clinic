@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="workspace-key" content="WORKSPACE_KEY">
+<title>Model Clinic — Embedding Workspace</title>
+<link rel="stylesheet" href="/common.css">
+<link rel="stylesheet" href="/graph.css">
+<link rel="stylesheet" href="/models.css">
+<script defer src="/common.js"></script>
+<script defer src="/graph.js"></script>
+<script defer src="/models.js"></script>
+<script defer src="/graph_map.js"></script>
+<script defer src="/graph_trace.js"></script>
+</head>
+<body class="embedding-app">
+<header class="workspace-top">
+  <a class="brand" href="/"><span class="logo" aria-hidden="true">◈</span><div>Model Clinic<small>Embedding graph</small></div></a>
+  <nav class="workspace-nav" aria-label="Workspaces"><a href="/" aria-current="page">Embedding graph</a><a href="/trace">Live trace</a><a href="/step">Layer stepper</a><a href="/chat">Long chats</a></nav>
+  <div id="model-menu"></div>
+  <button class="button primary" id="save" disabled>Save checkpoint</button>
+</header>
+<main>
+  <aside class="explorer">
+    <p id="model-note" class="model-note" role="status"></p>
+    <details class="checkpoint-panel">
+      <summary>Load for editing (reads the whole model)</summary>
+      <form id="load-form"><label class="visually-hidden" for="source">Checkpoint folder or model ID</label><input id="source" required placeholder="Folder or model ID"><button class="button" type="submit">Load for editing</button></form>
+      <p class="hint">Loading for editing reads the whole model (needed to change vectors). The map never does.</p>
+    </details>
+    <h2>Find a token</h2>
+    <label class="visually-hidden" for="search">Search tokens</label>
+    <input id="search" placeholder="Filter all tokens, or #ID" autocomplete="off" disabled>
+    <div id="results" class="scroll" aria-label="Vocabulary"></div>
+    <div id="pager" class="pager"><button id="prev-page" class="button" aria-label="Previous page" disabled>‹</button><span id="page-info" role="status"></span><button id="next-page" class="button" aria-label="Next page" disabled>›</button></div>
+    <h2>Neighbors</h2>
+    <div id="neighbors" class="scroll"></div>
+  </aside>
+  <section class="graph" aria-label="Token graph">
+    <canvas id="map-canvas" aria-label="Every token in the vocabulary, projected to 2D. Hover for details, click to pin."></canvas>
+    <canvas id="trace-canvas" aria-hidden="true"></canvas>
+    <canvas id="canvas" aria-label="Interactive graph. Token neighbors are also listed in the explorer." hidden></canvas>
+    <div class="canvas-header"><div><h1 id="view-title">All tokens</h1><p id="stats">Pick a model to map its vocabulary.</p></div>
+      <div class="tools">
+        <div class="view-tabs" role="group" aria-label="View"><button id="view-map" aria-pressed="true" title="Every token, projected to 2D">All tokens</button><button id="view-local" aria-pressed="false" title="Nearest neighbours of the selected token (needs the checkpoint loaded for editing)">Neighbourhood</button></div>
+        <button id="toggle-trace" type="button" aria-pressed="false" title="Follow a Live Trace and edit thoughts on the map">Trace</button>
+        <select id="map-color" aria-label="Colour points by"><option value="kind">Colour: token type</option><option value="norm">Colour: vector norm</option><option value="none">Colour: none</option></select>
+        <select id="map-method" aria-label="Projection"><option value="pca">PCA</option><option value="umap" disabled>UMAP (not installed)</option></select>
+        <button id="back" title="Previous token" aria-label="Previous token" disabled>←</button><button id="fit" title="Fit view" aria-label="Fit view">⌗</button><button id="settings" title="Graph options" aria-label="Graph options" aria-expanded="false">⚙</button>
+      </div>
+    </div>
+    <div id="map-progress" class="map-progress" hidden><div class="map-progress-bar"><i id="map-progress-fill"></i></div><span id="map-progress-text"></span></div>
+    <div id="map-tip" class="map-tip" hidden></div>
+    <div id="map-legend" class="map-legend" hidden></div>
+    <div id="empty"><span aria-hidden="true">◈</span><p id="empty-message">Pick a model to map every token.</p></div>
+    <div id="options" hidden>
+      <label>Neighbors <output id="limit-value">24</output><input id="limit" type="range" min="6" max="36" value="24"></label>
+      <label>Link distance <input id="spacing" type="range" min="55" max="150" value="90"></label>
+      <label class="check"><input id="labels" type="checkbox" checked> Show labels</label>
+    </div>
+    <div id="trace-bar" class="trace-bar" hidden>
+      <div class="trace-controls">
+        <button id="tr-play" class="button" type="button" title="Play / Pause trace">▶</button>
+        <button id="tr-prev" class="button" type="button" title="Previous token">◀</button>
+        <button id="tr-next" class="button" type="button" title="Next token">▶</button>
+        <input id="tr-scrub" type="range" min="0" max="0" value="0" aria-label="Trace step">
+        <span id="tr-step-info" class="tr-step-info">0 / 0</span>
+        <label class="check"><input id="tr-follow" type="checkbox" checked> Follow</label>
+        <label class="check" title="Dim the 248k background tokens so the trace stands out"><input id="tr-dim" type="checkbox" checked> Dim map</label>
+        <label class="check" title="Include prompt tokens in the trajectory"><input id="tr-prompt" type="checkbox"> Prompt</label>
+        <button id="tr-fit" class="button" type="button" title="Zoom camera to fit the trace trajectory">Fit trace</button>
+        <select id="tr-which" aria-label="Trace display">
+          <option value="both">Original + Fork</option>
+          <option value="orig">Original only</option>
+          <option value="fork">Fork only</option>
+        </select>
+        <button id="tr-reload" class="button" type="button" title="Fetch latest run from Live Trace">Load latest</button>
+        <button id="tr-clear" class="button" type="button" title="Hide trace overlay">Clear</button>
+      </div>
+      <div id="tr-strip" class="tr-strip" aria-label="Trace tokens"></div>
+    </div>
+    <div class="canvas-footer"><span id="footer-left"><i></i> Cosine similarity</span><span id="footer-mid">Drag to pan · Scroll to zoom</span><span id="zoom">100%</span></div>
+  </section>
+  <aside class="inspector">
+    <section id="thought-editor" class="thought-editor" hidden>
+      <h2>Thought steering</h2>
+      <div id="te-sync" class="te-sync" hidden></div>
+      <div id="te-step-head" class="te-step-head">Select a step in the trace bar.</div>
+      <div class="te-subhead">Step alternatives <small>(fork, ban, or nudge odds)</small></div>
+      <div id="te-alts" class="te-alts"></div>
+      <div id="te-map-box" class="te-map-box" hidden>
+        <div class="te-subhead">Selected map token</div>
+        <div id="te-map-token" class="te-map-token"></div>
+      </div>
+      <div class="te-subhead">Active logit biases <button id="te-clear-bias" class="button mini" type="button" hidden>Clear</button></div>
+      <div id="te-biases" class="te-biases"></div>
+      <label class="te-subhead" for="te-suffix">Optional thought words to inject</label>
+      <input id="te-suffix" type="text" placeholder="e.g. Wait, let me double-check…" autocomplete="off">
+      <label class="te-subhead" for="anomaly-factor">Anomaly stop factor</label>
+      <input id="anomaly-factor" type="number" step="0.1" min="1" placeholder="off" title="Stop generation when a token's entropy exceeds this factor times the median entropy of the previous 16 tokens (transformers only).">
+      <button id="te-close-think" class="button mini" type="button" title="Fill the inject box with this model's end-of-thinking marker at the current step, then Re-run from step">Close thinking at step</button>
+      <div class="te-actions">
+        <button id="te-fork-step" class="button primary" type="button">Re-run from step</button>
+        <button id="te-fork-prompt" class="button" type="button" title="Re-run from original prompt with active biases">From prompt</button>
+        <button id="te-stop" class="button" type="button" hidden>Stop</button>
+        <button id="te-promote" class="button" type="button" hidden title="Replace base trace with fork">Promote</button>
+      </div>
+      <div id="te-fork-status" class="te-status"></div>
+      <div id="te-compare" class="te-compare" hidden></div>
+    </section>
+    <h2>Token inspector</h2>
+    <div id="token-name">Select a token</div><p id="token-meta"></p>
+    <label class="field">Embedding table<select id="table" disabled><option value="input">Input embedding</option><option value="output">Output projection</option></select></label>
+    <div class="vector-overview" id="vector-overview" hidden>
+      <div><span>Dimensions</span><strong id="dimensions"></strong></div>
+      <div><span>Vector norm</span><strong id="vector-norm"></strong></div>
+    </div>
+    <p id="map-token-note" class="model-note" hidden></p>
+    <details class="vector-editor" id="vector-editor">
+      <summary>Edit vector</summary>
+      <label class="visually-hidden" for="vector">Embedding vector as JSON</label>
+      <textarea id="vector" spellcheck="false" disabled aria-label="Embedding vector as JSON"></textarea>
+      <div class="actions"><button class="button" id="reset" disabled>Reset draft</button><button class="button primary" id="apply" disabled>Apply vector</button></div>
+    </details>
+  </aside>
+</main>
+<footer><span id="indicator"></span><span id="status" role="status">Ready</span><span id="edited"></span></footer>
+<dialog id="save-dialog">
+  <form id="save-form">
+    <h2>Save checkpoint copy</h2>
+    <label for="destination">New folder path</label>
+    <input id="destination" required placeholder="checkpoints/qwen-edited">
+    <div class="actions"><button class="button" id="cancel-save" type="button">Cancel</button><button class="button primary" type="submit">Save copy</button></div>
+  </form>
+</dialog>
+</body>
+</html>

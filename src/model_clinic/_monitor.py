@@ -144,11 +144,19 @@ class ClinicMonitor:
     def _check_gradients(self, step):
         alerts = []
         max_norm = 0.0
+        saw_grad = False
         for name, p in self.model.named_parameters():
             if p.grad is None:
                 continue
+            saw_grad = True
             norm = p.grad.data.norm().item()
             max_norm = max(max_norm, norm)
+
+        if not saw_grad:
+            # No backward pass has populated any gradient yet (e.g. step 0
+            # before training, or a frozen model). max_norm == 0 here means
+            # "no data", not vanishing/exploding gradients.
+            return alerts
 
         self._grad_norm_history.append((step, max_norm))
         self._rolling_grad.append(max_norm)
@@ -174,8 +182,8 @@ class ClinicMonitor:
                     message=f"Gradient spike: {max_norm:.4f} > {_GRAD_EXPLOSION_REL}x avg ({avg:.4f})",
                 ))
 
-        # Vanishing.
-        if max_norm < _GRAD_VANISHING and max_norm >= 0:
+        # Vanishing (only reached when at least one grad exists).
+        if max_norm < _GRAD_VANISHING:
             alerts.append(MonitorAlert(
                 step=step,
                 condition="gradient_vanishing",
@@ -262,5 +270,12 @@ class ClinicMonitor:
         self._layer_stds.clear()
         return alerts
 
-    def __del__(self):
+    def close(self):
+        """Remove forward hooks now instead of waiting for garbage collection."""
         self._remove_hooks()
+
+    def __del__(self):
+        try:
+            self._remove_hooks()
+        except Exception:
+            pass  # __init__ may have failed before _hooks existed

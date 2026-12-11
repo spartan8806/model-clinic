@@ -4,6 +4,8 @@ Maps each condition to relevant papers, blog posts, and guides that
 explain the underlying issue and remediation strategies.
 """
 
+import copy
+
 
 CONDITION_REFERENCES = {
     # ── Static conditions ─────────────────────────────────────────────
@@ -313,21 +315,64 @@ CONDITION_REFERENCES = {
 }
 
 
+def _normalize_condition(condition):
+    """Return the canonical lookup key for a condition name, or None."""
+    if not isinstance(condition, str):
+        return None
+    return condition.strip().casefold()
+
+
+def _text(value):
+    """Render a reference field as stripped text ('' for None)."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    return str(value).strip()
+
+
 def get_references(condition: str) -> list:
-    """Get references for a condition. Returns empty list if none."""
-    return CONDITION_REFERENCES.get(condition, [])
+    """Get references for a condition. Returns empty list if none.
+
+    Matching is case-insensitive and ignores surrounding whitespace.
+    Unknown conditions — including empty, path-like, and non-string
+    values — return ``[]`` rather than raising. The returned list/dicts
+    are copies: mutating them does not corrupt ``CONDITION_REFERENCES``.
+    """
+    key = _normalize_condition(condition)
+    if key is None:
+        return []
+    refs = CONDITION_REFERENCES.get(key)
+    if not isinstance(refs, (list, tuple)):
+        return []
+    return copy.deepcopy(list(refs))
 
 
 def format_references(condition: str) -> str:
-    """Format references for CLI display."""
+    """Format references for CLI display.
+
+    Returns ``""`` when there are no usable references. Malformed
+    entries (non-dicts, missing/blank titles) are skipped rather than
+    raising ``KeyError``.
+    """
     refs = get_references(condition)
     if not refs:
         return ""
-    lines = [f"  References for {condition}:"]
+    key = _normalize_condition(condition) or ""
+    lines = []
     for ref in refs:
-        lines.append(f"    - {ref['title']}")
-        if ref.get("url"):
-            lines.append(f"      {ref['url']}")
-        if ref.get("note"):
-            lines.append(f"      {ref['note']}")
+        if not isinstance(ref, dict):
+            continue
+        title = _text(ref.get("title"))
+        if not title:
+            continue
+        if not lines:
+            lines.append(f"  References for {key}:")
+        lines.append(f"    - {title}")
+        url = _text(ref.get("url"))
+        if url:
+            lines.append(f"      {url}")
+        note = _text(ref.get("note"))
+        if note:
+            lines.append(f"      {note}")
     return "\n".join(lines)

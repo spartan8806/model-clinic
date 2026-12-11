@@ -15,12 +15,36 @@ from collections import defaultdict
 import torch
 
 from model_clinic._loader import load_state_dict
+from model_clinic._tools.diff import _json_safe
+
+
+def _desc_num(value):
+    """Sort key putting NaN/None last under reverse=True sorts."""
+    if isinstance(value, (int, float)) and value == value:
+        return value
+    return float("-inf")
 
 
 def param_stats(name, tensor):
     """Compute stats for a single parameter."""
     t = tensor.float()
     numel = t.numel()
+
+    if numel == 0:
+        stats = {
+            "name": name,
+            "shape": list(tensor.shape),
+            "dtype": str(tensor.dtype),
+            "numel": 0,
+            "mean": None,
+            "std": None,
+            "min": None,
+            "max": None,
+            "abs_mean": None,
+            "norm": None,
+            "sparsity": None,
+        }
+        return stats
 
     stats = {
         "name": name,
@@ -74,12 +98,17 @@ def format_stats(stats, verbose=False):
             extra += f" (sig={stats['sigmoid']:.6f})"
         line += extra
     else:
-        line += (
-            f"  mean={stats['mean']:+.4e}  std={stats['std']:.4e}"
-            f"  [{stats['min']:+.4e}, {stats['max']:+.4e}]"
-        )
+        if stats["mean"] is None:
+            line += "  (empty)"
+        else:
+            line += (
+                f"  mean={stats['mean']:+.4e}  std={stats['std']:.4e}"
+                f"  [{stats['min']:+.4e}, {stats['max']:+.4e}]"
+            )
         if verbose:
-            line += f"  norm={stats['norm']:.4f}  sparsity={stats['sparsity']:.1%}"
+            norm = stats["norm"]
+            sparsity = stats["sparsity"]
+            line += f"  norm={norm:.4f}  sparsity={sparsity:.1%}" if norm is not None and sparsity is not None else "  norm=n/a  sparsity=n/a"
 
     return line
 
@@ -119,13 +148,13 @@ def main():
         return
 
     if args.sort == "norm":
-        all_stats.sort(key=lambda s: s["norm"], reverse=True)
+        all_stats.sort(key=lambda s: _desc_num(s["norm"]), reverse=True)
     elif args.sort == "std":
-        all_stats.sort(key=lambda s: s["std"], reverse=True)
+        all_stats.sort(key=lambda s: _desc_num(s["std"]), reverse=True)
     elif args.sort == "numel":
-        all_stats.sort(key=lambda s: s["numel"], reverse=True)
+        all_stats.sort(key=lambda s: _desc_num(s["numel"]), reverse=True)
     elif args.sort == "sparsity":
-        all_stats.sort(key=lambda s: s["sparsity"], reverse=True)
+        all_stats.sort(key=lambda s: _desc_num(s["sparsity"]), reverse=True)
 
     if args.top:
         all_stats = all_stats[:args.top]
@@ -137,7 +166,7 @@ def main():
     )
     print(f"\nParameters: {len(all_stats):,} tensors, {total_params:,} values ({total_bytes/1024**2:.1f} MB)")
 
-    avg_sparsity = sum(s["sparsity"] * s["numel"] for s in all_stats) / max(total_params, 1)
+    avg_sparsity = sum((s["sparsity"] or 0.0) * s["numel"] for s in all_stats) / max(total_params, 1)
     print(f"Avg sparsity: {avg_sparsity:.2%}")
 
     gates = [s for s in all_stats if "gate" in s["name"].lower() and "value" in s]
@@ -152,7 +181,7 @@ def main():
         print(f"\nModule groups ({len(groups)}):")
         for group, stats_list in sorted(groups.items()):
             g_params = sum(s["numel"] for s in stats_list)
-            g_norm = sum(s["norm"] ** 2 for s in stats_list) ** 0.5
+            g_norm = sum((s["norm"] or 0.0) ** 2 for s in stats_list) ** 0.5
             print(f"  {group:<50s} {len(stats_list):3d} tensors  {g_params:>12,} params  norm={g_norm:.4f}")
     else:
         print(f"\n{'='*120}")
@@ -168,7 +197,7 @@ def main():
             "params": all_stats,
         }
         with open(args.export, "w") as f:
-            json.dump(export_data, f, indent=2, default=str)
+            json.dump(_json_safe(export_data), f, indent=2, default=str, allow_nan=False)
         print(f"\nExported to {args.export}")
 
 

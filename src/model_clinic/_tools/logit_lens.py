@@ -8,6 +8,7 @@ Usage:
 
 import argparse
 import json
+import math
 import os
 
 os.environ.setdefault("PYTHONIOENCODING", "utf-8")
@@ -17,6 +18,30 @@ import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from model_clinic._utils import device_auto
+
+
+def _finite_or_none(value):
+    return value if value is not None and math.isfinite(value) else None
+
+
+def _json_safe(value):
+    """Recursively replace non-finite floats (NaN/Infinity) with strings,
+    so exports stay valid JSON for strict parsers."""
+    if isinstance(value, float):
+        if math.isnan(value):
+            return "NaN"
+        if math.isinf(value):
+            return "Infinity" if value > 0 else "-Infinity"
+        return value
+    if isinstance(value, dict):
+        return {k: _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    return value
+
+
+def _fmt(value, spec):
+    return format(value, spec) if _finite_or_none(value) is not None else "n/a"
 
 
 def get_layer_outputs(model, input_ids):
@@ -31,7 +56,7 @@ def get_layer_outputs(model, input_ids):
 
 def logit_lens_analysis(model, tokenizer, text, top_k=10, last_token_only=False, show_all=False):
     """Project each layer's hidden state through lm_head."""
-    device = next(model.parameters()).device
+    device = next((p.device for p in model.parameters()), torch.device("cpu"))
 
     messages = [{"role": "user", "content": text}]
     formatted = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
@@ -41,11 +66,19 @@ def logit_lens_analysis(model, tokenizer, text, top_k=10, last_token_only=False,
     with torch.no_grad():
         hidden_states, final_logits = get_layer_outputs(model, input_ids)
 
+    if not hidden_states:
+        # Model returned no hidden states; nothing to project.
+        return [], tokens, 0
+
     lm_head = model.lm_head
     final_norm = model.model.norm
 
     num_layers = len(hidden_states) - 1
     seq_len = input_ids.size(1)
+
+    if seq_len == 0:
+        # No positions to analyze (tokens[-1] would crash).
+        return [], tokens, num_layers
 
     if last_token_only:
         positions = [seq_len - 1]
@@ -76,15 +109,29 @@ def logit_lens_analysis(model, tokenizer, text, top_k=10, last_token_only=False,
             logits = lm_head(h_normed)
 
             probs = F.softmax(logits.float(), dim=-1)
-            top_probs, top_ids = probs.topk(top_k, dim=-1)
+            vocab_size = probs.size(-1)
+            # Clamp k to the vocabulary: topk(k > vocab) crashes and a
+            # negative k is invalid. Loop over what topk actually returns.
+            k = max(0, min(int(top_k), vocab_size))
+            # Rank only finite probs: NaN (from NaN/Inf logits) wins a
+            # topk and would be reported as the top prediction.
+            rankable = torch.where(
+                torch.isfinite(probs), probs,
+                torch.full_like(probs, float("-inf")))
+            top_probs, top_ids = rankable.topk(k, dim=-1) if k else (
+                rankable.new_empty((rankable.size(0), 0)),
+                torch.empty((rankable.size(0), 0), dtype=torch.long, device=rankable.device))
 
             top_tokens = []
-            for j in range(top_k):
+            for j in range(top_ids.size(1)):
+                prob = _finite_or_none(probs[0, top_ids[0, j]].item())
+                if prob is None:
+                    continue
                 tok = tokenizer.decode(top_ids[0, j])
-                prob = top_probs[0, j].item()
                 top_tokens.append({"token": tok.strip(), "prob": prob})
 
-            entropy = -(probs * probs.clamp(min=1e-10).log()).sum(-1).item()
+            entropy = _finite_or_none(
+                -(probs * probs.clamp(min=1e-10).log()).sum(-1).item())
 
             layer_label = "embed" if layer_idx == 0 else f"L{layer_idx - 1}"
             pos_result["layers"].append({
@@ -122,10 +169,10 @@ def print_lens_results(results, tokens, num_layers, top_k):
             def safe(s):
                 return s.encode("ascii", errors="replace").decode("ascii")
             top_str = "  ".join(
-                f"{safe(repr(t['token']))}({t['prob']:.1%})" for t in top[:5]
+                f"{safe(repr(t['token']))}({_fmt(t['prob'], '.1%')})" for t in top[:5]
             )
 
-            print(f"{layer:<8} {entropy:>7.2f} | {top_str}")
+            print(f"{layer:<8} {_fmt(entropy, '>7.2f')} | {top_str}")
 
 
 def main():
@@ -136,6 +183,8 @@ def main():
     parser.add_argument("--last-token", action="store_true", help="Only analyze last token")
     parser.add_argument("--all-layers", action="store_true", help="Show every layer")
     parser.add_argument("--export", type=str, default=None, help="Export to JSON")
+    parser.add_argument("--trust-remote-code", action="store_true",
+                        help="Execute custom code from the model repo (only for repos you trust)")
     args = parser.parse_args()
 
     device = device_auto()
@@ -143,11 +192,12 @@ def main():
     print(f"Model: {args.model}")
     print(f"Prompt: {repr(args.prompt)}")
 
-    tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=args.trust_remote_code)
     model = AutoModelForCausalLM.from_pretrained(
         args.model,
         torch_dtype=torch.float32,
         output_hidden_states=True,
+        trust_remote_code=args.trust_remote_code,
     ).to(device)
     model.eval()
 
@@ -162,7 +212,8 @@ def main():
 
     if args.export:
         with open(args.export, "w") as f:
-            json.dump({"prompt": args.prompt, "model": args.model, "results": results}, f, indent=2)
+            json.dump(_json_safe({"prompt": args.prompt, "model": args.model, "results": results}),
+                      f, indent=2, default=str, allow_nan=False)
         print(f"\nExported to {args.export}")
 
 

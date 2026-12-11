@@ -1,12 +1,26 @@
 """Tests for the unified loader."""
 
 import torch
+import pytest
 import tempfile
 import os
 from model_clinic._loader import load_state_dict, build_meta, save_state_dict
 
 
 class TestLoadStateDict:
+
+    @pytest.mark.parametrize("checkpoint", [
+        {"epoch": 12, "loss": 1.0},
+        {"epoch": torch.tensor(12), "layer.0.neuron_age": torch.ones(5)},
+        {"state_dict": {"epoch": 12}},
+        {"model_type": "composite"},
+        {"weight": torch.empty(0)},
+    ])
+    def test_no_model_weights(self, tmp_path, checkpoint):
+        path = tmp_path / "metadata.pt"
+        torch.save(checkpoint, path)
+        with pytest.raises(ValueError, match="no model weights"):
+            load_state_dict(path)
 
     def test_load_generic_checkpoint(self, tmp_path):
         sd = {"weight": torch.randn(32, 32), "bias": torch.randn(32)}
@@ -55,6 +69,31 @@ class TestBuildMeta:
 
 
 class TestSaveStateDict:
+
+    def test_safetensors_round_trip_and_format_conversion(self, tmp_path):
+        st = pytest.importorskip("safetensors.torch")
+        from safetensors import safe_open
+
+        source = tmp_path / "original.safetensors"
+        treated = tmp_path / "treated.safetensors"
+        pt = tmp_path / "weights.pt"
+        st.save_file({"a": torch.ones(3), "b": torch.zeros(2)}, str(source),
+                     metadata={"format": "pt"})
+        save_state_dict({"a": torch.full((3,), 2.)}, source, treated)
+        with safe_open(str(treated), framework="pt") as saved:
+            assert saved.metadata() == {"format": "pt"}
+            assert saved.get_tensor("a").tolist() == [2., 2., 2.]
+            assert saved.get_tensor("b").tolist() == [0., 0.]
+        weights, _ = load_state_dict(treated)
+        # "a" is unchanged from the source, so the patched count is 0.
+        assert save_state_dict({"a": weights["a"]}, treated, pt) == 0
+        assert save_state_dict({"a": torch.full((3,), 9.)}, treated, tmp_path / "weights2.pt") == 1
+        converted = torch.load(pt, weights_only=True)
+        assert torch.equal(converted["a"], weights["a"])
+        assert torch.equal(converted["b"], weights["b"])
+        weights["alias"] = weights["a"]
+        save_state_dict(weights, pt, treated)
+        assert torch.equal(st.load_file(str(treated))["alias"], weights["a"])
 
     def test_save_and_reload(self, tmp_path):
         sd = {"weight": torch.randn(32, 32), "bias": torch.randn(32)}

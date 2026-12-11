@@ -135,6 +135,7 @@ def distill_repair(
     num_steps: int = 200,
     lr: float = 1e-4,
     device: str = "cpu",
+    report_out: Optional[list] = None,
 ) -> nn.Module:
     """Knowledge-distillation repair: reset dead modules and retrain them.
 
@@ -158,8 +159,18 @@ def distill_repair(
 
     Returns:
         The repaired model (same object, modified in-place).
+        If ``report_out`` (a list) is given, a :class:`DistillReport` for
+        this run is appended to it.
     """
+    def _emit(report):
+        if report_out is not None:
+            report_out.append(report)
+
     if not dead_modules or not calibration_loader:
+        _emit(DistillReport(
+            dead_modules=list(dead_modules or []), steps_run=0,
+            loss_start=0.0, loss_end=0.0, params_reset=0,
+            params_total=sum(p.numel() for p in model.parameters())))
         return model
 
     model = model.to(device)
@@ -189,64 +200,95 @@ def distill_repair(
     model = model.to(device)
 
     # --- 3. Freeze everything except dead modules ----------------------
+    saved_requires_grad = {name: p.requires_grad for name, p in model.named_parameters()}
     for name, param in model.named_parameters():
         param.requires_grad = _is_under_dead(name, dead_modules)
 
     trainable = [p for p in model.parameters() if p.requires_grad]
     if not trainable:
         # Nothing to train — all dead params might be non-float / no params
+        for name, param in model.named_parameters():
+            param.requires_grad = saved_requires_grad[name]
+        _emit(DistillReport(
+            dead_modules=list(dead_modules), steps_run=0,
+            loss_start=0.0, loss_end=0.0, params_reset=params_reset,
+            params_total=params_total))
         return model
 
+    # Snapshot the freshly-reset dead parameters: if training diverges to a
+    # non-finite loss, restoring these leaves sane Xavier weights instead
+    # of NaNs.
+    reset_snapshot = {
+        name: p.detach().clone()
+        for name, p in model.named_parameters() if p.requires_grad
+    }
+
     # --- 4. Distillation loop ------------------------------------------
-    model.train()
+    # Stay in eval mode: teacher outputs were captured in eval mode, so the
+    # student must be matched under the same normalization/dropout regime.
     optimizer = torch.optim.AdamW(trainable, lr=lr)
     loss_fn = nn.MSELoss()
 
     loss_start = None
     loss_end = None
+    steps_run = 0
 
-    for step in range(num_steps):
-        total_loss = torch.tensor(0.0, device=device)
-        count = 0
+    try:
+        for step in range(num_steps):
+            total_loss = torch.tensor(0.0, device=device)
+            count = 0
 
-        for i, inp in enumerate(calibration_loader):
-            inp = inp.to(device)
-            student_out = model(inp)
+            for i, inp in enumerate(calibration_loader):
+                inp = inp.to(device)
+                student_out = model(inp)
 
-            # Handle tuple/dict outputs — take the first tensor
-            student_tensor = _extract_tensor(student_out)
-            teacher_tensor = teacher_outputs[i].to(device)
+                # Handle tuple/dict outputs — take the first tensor
+                student_tensor = _extract_tensor(student_out)
+                teacher_tensor = teacher_outputs[i].to(device)
 
-            # Align shapes if needed (teacher may differ after reset)
-            if student_tensor.shape != teacher_tensor.shape:
-                min_len = min(student_tensor.shape[0], teacher_tensor.shape[0])
-                student_tensor = student_tensor[:min_len]
-                teacher_tensor = teacher_tensor[:min_len]
+                # Align shapes if needed (teacher may differ after reset)
+                if student_tensor.shape != teacher_tensor.shape:
+                    min_len = min(student_tensor.shape[0], teacher_tensor.shape[0])
+                    student_tensor = student_tensor[:min_len]
+                    teacher_tensor = teacher_tensor[:min_len]
 
-            loss = loss_fn(student_tensor, teacher_tensor)
-            total_loss = total_loss + loss
-            count += 1
+                loss = loss_fn(student_tensor, teacher_tensor)
+                total_loss = total_loss + loss
+                count += 1
 
-        if count == 0:
-            break
+            if count == 0:
+                break
 
-        avg_loss = total_loss / count
+            avg_loss = total_loss / count
 
-        if loss_start is None:
-            loss_start = avg_loss.item()
+            if loss_start is None:
+                loss_start = avg_loss.item()
 
-        optimizer.zero_grad()
-        avg_loss.backward()
-        optimizer.step()
+            if not torch.isfinite(avg_loss):
+                with torch.no_grad():
+                    for name, param in model.named_parameters():
+                        if name in reset_snapshot:
+                            param.copy_(reset_snapshot[name])
+                loss_end = avg_loss.item()
+                break
 
-        loss_end = avg_loss.item()
+            optimizer.zero_grad()
+            avg_loss.backward()
+            optimizer.step()
 
-    # --- 5. Clean up ---------------------------------------------------
-    # Unfreeze everything
-    for param in model.parameters():
-        param.requires_grad = True
+            loss_end = avg_loss.item()
+            steps_run = step + 1
+    finally:
+        # Always restore the caller's freeze state, even on failure.
+        for name, param in model.named_parameters():
+            param.requires_grad = saved_requires_grad[name]
+        model.eval()
 
-    model.eval()
+    _emit(DistillReport(
+        dead_modules=list(dead_modules), steps_run=steps_run,
+        loss_start=loss_start or 0.0, loss_end=loss_end or 0.0,
+        params_reset=params_reset, params_total=params_total))
+
     return model
 
 

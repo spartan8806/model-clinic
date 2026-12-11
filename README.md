@@ -196,6 +196,11 @@ RESULT: VALID
 | `model-logit-lens` | Watch predictions form layer by layer |
 | `model-clinic demo` | Generate and examine a synthetic broken model |
 
+Standalone scripts `model-validate`, `model-report`, `model-compare`, and
+`model-demo` run the same modules as the corresponding `model-clinic`
+subcommands above. `model-clinic-mcp` starts the MCP server (requires the
+`mcp` extra: `pip install model-clinic[mcp]`).
+
 ## Python API
 
 ```python
@@ -385,3 +390,121 @@ pytest tests/ -v
 ## License
 
 MIT
+
+## Token mapping and editing
+
+Install the Hugging Face extras with `pip install -e ".[hf]"`. The map
+command loads only the tokenizer. Each JSON Lines record contains a token
+ID, its vocabulary spelling(s), its independently decoded text, and its
+special-token flag. Some byte-based tokens only decode cleanly in context.
+
+```sh
+model-tokens map ./checkpoint > tokens.jsonl
+model-tokens map ./checkpoint --text "Example prompt"
+model-tokens show ./checkpoint 42 > vector.json
+# Edit the numeric JSON array in vector.json, keeping its original length.
+model-tokens edit ./checkpoint 42 --vector vector.json --output ./edited-checkpoint
+```
+
+Use `--table output` with `show` or `edit` for the token's prediction
+weights. An edit affects both tables when the model shares their weights.
+The output directory must be new. It contains the modified Hugging Face
+checkpoint and the original tokenizer rules. The vocabulary describes
+how text is tokenized. A token's behavior also depends on its context
+and the rest of the model.
+
+### Token graph workspace
+
+Launch `model-token-graph` or pass a checkpoint folder or Hugging Face model
+ID, such as `model-token-graph Qwen/Qwen2.5-0.5B-Instruct`. The workspace
+opens in your browser and the model runs in a server bound to localhost.
+The workspace UI is still in development.
+
+**All tokens.** The page opens on a map of the *whole* vocabulary (every token,
+100k-260k points, WebGL). Pick the model in the header **Model** panel (the same
+panel is on Layer stepper and Live trace). At start the workspace scans this PC in
+the background: the known model folders first (Hugging Face cache, LM Studio, Ollama,
+text-generation-webui, `~/models`, `--models-dir`), then every fixed drive, skipping
+Windows, Program Files, `$Recycle.Bin`, `node_modules`, `.git` and similar, with a depth
+and time cap. It lists `*.gguf` files and folders holding `config.json` plus
+safetensors; Ollama blobs are named from their manifests. Progress is shown, results
+are cached, and **Rescan** repeats it. Set an SSH host in the **ssh machine** box or with the command-line flag
+`--remote-host HOST`. The workspace lists that machine's models and projects them *there* with a small helper kept under
+`~/.cache/model-clinic-remote`, so only coordinates, norms and labels cross ssh (cached
+here by remote path, size and mtime). Entries show whether a model is local or remote; anything that can't
+run says why on its row. **Add model path** takes `C:\models\x.gguf`, a folder, or
+`gpu-host:/srv/models/x.gguf`, and **Browse...** walks folders on either machine; additions are
+saved in `%APPDATA%\model-clinic\models.json` (`~/.config/model-clinic/` elsewhere,
+`$MODEL_CLINIC_CONFIG` to move it). `--no-scan` skips the automatic scan.
+
+Stepping and tracing a picked model: a PC Hugging Face checkpoint loads in-process
+(CPU, or CUDA if chosen); a PC GGUF starts a loopback `llama-server` (found on PATH,
+beside the GGUF, or via `MODEL_CLINIC_LLAMA_SERVER`); a remote GGUF is reached through
+an owned `ssh -N -L 127.0.0.1:PORT:127.0.0.1:REMOTE` forward to a llama-server already
+running there, or to one the workspace starts under `~/.cache/model-clinic-remote`.
+The forward never listens publicly and is closed when the workspace exits. Positions are a PCA of the real
+embedding matrix (UMAP on top of PCA if `umap-learn` is installed), computed
+once per file and cached in `~/.cache/model-clinic/embedding-maps`
+(`$MODEL_CLINIC_CACHE` to move it). Hover shows the id and text, click pins a
+token and reads its vector and exact cosine neighbours, search highlights every
+match, `#42` jumps to a token, and points can be coloured by token type or norm.
+
+Only the token embedding is read: `token_embd.weight` through mmap for GGUF
+(F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/Q4_K/Q5_K/Q6_K and PrismML's ternary PTQ1_0 built in;
+the rest via `pip install gguf`), or the embedding tensor's shard for safetensors.
+Rows are dequantized in ~64 MB chunks and projected with randomized PCA, so a
+27B model never loads. Measured: Qwen3-0.6B 2.2 s, Qwen2.5-7B Q4_K_M 12 s
+(0.76 GB peak), Ternary-Bonsai-2.5-27B PTQ1_0 37 s (0.64 GB peak). A llama.cpp
+server cannot expose its embedding matrix, so the map runs where the GGUF file
+is.
+
+Bonsai stores embedding rows in a rotated (Hadamard) basis. Distances, neighbours
+and the map are unaffected; the raw vector values are the stored latent rows.
+
+**Neighbourhood** is the per-token graph. It needs the checkpoint loaded for
+editing (**Load for editing**, which loads the whole Hugging Face model). Click
+a node or a neighbor in the sidebar to recenter. Drag the canvas to pan and
+scroll to zoom. Graph options let you adjust the number of neighbors, link
+distance, and labels. Lines represent cosine similarity in the selected
+embedding table. Once loaded, "Loaded for editing" in the model list maps the
+in-memory weights, including unapplied edits after you reopen it.
+
+Edit the vector in the inspector and select **Apply vector** to update the
+graph. If the model shares its input and output weights, both views reflect
+the edit. **Save checkpoint** writes the edited model and its tokenizer to
+a new folder.
+
+### Live token trace
+
+`model-clinic trace` opens a page that streams **every token** a local model
+generates: prompt, thinking and answer tokens, each with its id, probability,
+top-k alternatives and entropy. Thinking (`<think>…</think>`, or gpt-oss
+`analysis`) and the answer appear in separate panes.
+
+```bash
+# llama.cpp server already running on this machine (loopback URLs only)
+model-clinic trace --llama-url http://127.0.0.1:8080
+# or a Hugging Face checkpoint (exact entropy, prompt log-probs, logit lens)
+model-clinic trace --device cuda
+```
+
+Hover a token to inspect it, click to pin. Search by text or `#id`, and jump
+between low-confidence or high-entropy tokens. Export the run as JSON. llama.cpp
+reports only the top-k, so its entropy is shown as a lower bound. Values a
+backend can't measure are shown as unavailable, never estimated. Hosted
+reasoning APIs (for example OpenAI's) don't expose raw thinking tokens, so use
+an open-weights reasoning model such as Qwen3 or DeepSeek-R1-Distill.
+
+For a remote GPU host, run it there with `--no-browser --port 18747` and
+forward the port: `ssh -N -L 18747:127.0.0.1:18747 host`, then open
+`http://127.0.0.1:18747/trace`.
+
+### Layer stepper
+
+`/step` (the former token trace) runs one forward pass at a time and shows
+per-block residual, attention and MLP norms and attention weights for the
+last position. Step follows the highest-logit token. Select a candidate to
+force it, or use the branch history. The context is bounded by the model's
+limit — its `max_position_embeddings` (4096 tokens when unset), or a
+llama.cpp server's reported context — so use the live trace to watch full
+generations.

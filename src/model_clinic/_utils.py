@@ -3,6 +3,27 @@
 import torch
 
 
+_METADATA_KEYWORDS = (
+    "neuron_age", "total_steps", "loss_idx", "gradient_sq_ema", "original_size",
+    "growth_mask", "growth_score", "neuron_mask", "step_count", "update_count",
+    "activation_count", "last_growth_step", "neurons_born", "gradient_ema",
+    "activation_ema", "usefulness_score",
+)
+
+
+def _is_metadata_tensor(name, tensor):
+    name = str(name).lower()
+    return ((name.startswith("binding/") and name.endswith("/shape"))
+            or (tensor.ndim == 0 and name in {"epoch", "step", "global_step", "loss", "training_loss"})
+            or any(keyword in name for keyword in _METADATA_KEYWORDS))
+
+
+def require_model_weights(state_dict):
+    if not any(isinstance(t, torch.Tensor) and t.numel() and not _is_metadata_tensor(k, t)
+               for k, t in state_dict.items()):
+        raise ValueError("Cannot assess this checkpoint: it contains no model weights.")
+
+
 def device_auto():
     """Pick best available device."""
     if torch.cuda.is_available():

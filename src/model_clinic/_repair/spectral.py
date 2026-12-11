@@ -78,8 +78,9 @@ def spectral_analysis(tensor):
 
     energy_dist = torch.cumsum(sv ** 2, dim=0) / total_energy
 
-    # Effective rank: number of SVs for 99% energy
-    effective_rank = (torch.searchsorted(energy_dist, torch.tensor(0.99)) + 1).item()
+    # Effective rank: number of SVs for 99% energy. (Counting entries below
+    # the threshold avoids a device mismatch when sv lives on CUDA.)
+    effective_rank = (energy_dist < 0.99).sum().item() + 1
     effective_rank = min(effective_rank, len(sv))
 
     # Condition number
@@ -105,98 +106,16 @@ def spectral_denoise(tensor, energy_threshold=0.99, max_condition=1000,
                      min_rank_ratio=0.1):
     """SVD-based denoising. Truncate singular values that carry noise.
 
-    Selects an effective rank by intersecting two criteria:
-    1. Energy threshold — keep enough SVs to retain `energy_threshold` of total
-       spectral energy (sum of squared singular values).
-    2. Condition cap — drop SVs smaller than S[0] / max_condition.
-
-    The more conservative (lower) rank wins, but we never go below
-    `min_rank_ratio * min(m, n)` to prevent over-truncation.
-
-    Args:
-        tensor: 2D+ PyTorch tensor to denoise.
-        energy_threshold: fraction of spectral energy to preserve (default 0.99).
-        max_condition: maximum condition number after truncation (default 1000).
-        min_rank_ratio: never truncate below this fraction of original rank (default 0.1).
-
-    Returns:
-        Denoised tensor (same shape and dtype as input), or the original tensor
-        unchanged if it's 1D, too small, or already well-conditioned.
+    Thin wrapper over :func:`spectral_denoise_with_report` (the single
+    implementation): selects an effective rank by intersecting an energy
+    threshold with a condition-number cap, never going below
+    ``min_rank_ratio * min(m, n)``. Returns the denoised tensor, or the
+    original unchanged if it is 1D, too small, or already well-conditioned.
     """
-    # Edge cases: skip non-2D and tiny tensors
-    if tensor.dim() < 2:
-        return tensor
-    if tensor.shape[0] < 2 or tensor.shape[1] < 2:
-        return tensor
-
-    original_dtype = tensor.dtype
-    t = tensor.float()
-
-    # For higher-dim tensors, reshape to 2D
-    original_shape = t.shape
-    if t.dim() > 2:
-        t = t.reshape(t.shape[0], -1)
-
-    m, n = t.shape
-    min_dim = min(m, n)
-
-    # Compute SVD
-    try:
-        U, S, Vt = torch.linalg.svd(t, full_matrices=False)
-    except Exception:
-        return tensor
-
-    # Check if already well-conditioned — skip if so
-    sv_pos = S[S > 1e-10]
-    if len(sv_pos) < 2:
-        return tensor
-    condition_before = (sv_pos[0] / sv_pos[-1]).item()
-    if condition_before <= max_condition:
-        return tensor
-
-    # Method 1: Energy-based rank selection
-    total_energy = (S ** 2).sum()
-    if total_energy < 1e-30:
-        return tensor
-    cumulative_energy = torch.cumsum(S ** 2, dim=0) / total_energy
-    rank_energy = (torch.searchsorted(cumulative_energy, torch.tensor(energy_threshold)) + 1).item()
-    rank_energy = min(rank_energy, len(S))
-
-    # Method 2: Condition number cap
-    threshold_sv = S[0] / max_condition
-    rank_condition = (S > threshold_sv).sum().item()
-
-    # Take the more conservative (lower) rank
-    effective_rank = min(rank_energy, rank_condition)
-
-    # Apply minimum rank floor
-    min_rank = max(1, int(min_dim * min_rank_ratio))
-    effective_rank = max(effective_rank, min_rank)
-
-    # Don't exceed the number of available singular values
-    effective_rank = min(effective_rank, len(S))
-
-    # If we're keeping everything, no-op
-    if effective_rank >= len(S):
-        return tensor
-
-    # Reconstruct with truncated SVD
-    U_trunc = U[:, :effective_rank]
-    S_trunc = S[:effective_rank].clone()
-    Vt_trunc = Vt[:effective_rank, :]
-
-    # Clamp small SVs so condition number stays within max_condition,
-    # even when min_rank_ratio forces us to keep more components
-    sv_floor = S_trunc[0] / max_condition
-    S_trunc = torch.clamp(S_trunc, min=sv_floor.item())
-
-    reconstructed = U_trunc @ torch.diag(S_trunc) @ Vt_trunc
-
-    # Reshape back if needed
-    if len(original_shape) > 2:
-        reconstructed = reconstructed.reshape(original_shape)
-
-    return reconstructed.to(original_dtype)
+    denoised, _report = spectral_denoise_with_report(
+        tensor, "", energy_threshold=energy_threshold,
+        max_condition=max_condition, min_rank_ratio=min_rank_ratio)
+    return denoised
 
 
 def spectral_denoise_with_report(tensor, param_name, energy_threshold=0.99,
@@ -289,7 +208,7 @@ def spectral_denoise_with_report(tensor, param_name, energy_threshold=0.99,
 
     cumulative_energy = torch.cumsum(S ** 2, dim=0) / total_energy
 
-    rank_energy = (torch.searchsorted(cumulative_energy, torch.tensor(energy_threshold)) + 1).item()
+    rank_energy = (cumulative_energy < energy_threshold).sum().item() + 1
     rank_energy = min(rank_energy, len(S))
 
     threshold_sv = S[0] / max_condition

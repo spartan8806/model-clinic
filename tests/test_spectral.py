@@ -223,6 +223,27 @@ class TestSpectralReport:
         assert report.energy_retained == 1.0
 
 
+def test_spectral_cli_repair_and_save(tmp_path, monkeypatch):
+    """The spectral CLI save path must reach save_state_dict with all args."""
+    import sys
+
+    from model_clinic._tools import spectral_cmd
+
+    U = torch.linalg.qr(torch.randn(64, 64))[0]
+    V = torch.linalg.qr(torch.randn(64, 64))[0]
+    S = torch.tensor([1e5, 1e3, 10.0] + [1e-4] * 61)
+    bad = U @ torch.diag(S) @ V
+    src = tmp_path / "bad.pt"
+    out = tmp_path / "fixed.pt"
+    torch.save({"w": bad}, str(src))
+    monkeypatch.setattr(sys, "argv", [
+        "model-clinic spectral", str(src), "--repair", "--save", str(out)])
+    spectral_cmd.main()
+    assert out.exists()
+    saved = torch.load(str(out), weights_only=True)["w"]
+    assert saved.shape == bad.shape
+
+
 class TestPrescriptionIntegration:
     """Test spectral_denoise integrates with prescribe() and apply_treatment()."""
 
@@ -312,6 +333,25 @@ class TestPrescriptionIntegration:
         # Reconstruction error should be small
         error = (original - treated).norm() / original.norm()
         assert error < 0.05
+
+    def test_apply_treatment_spectral_nan_reports_svd_failure(self):
+        """A NaN tensor fails SVD; report that, not 'already well-conditioned'."""
+        param_name = "layers.0.self_attn.q_proj.weight"
+        tensor = torch.randn(64, 64)
+        tensor[0, 0] = float("nan")
+        state_dict = {param_name: tensor}
+        finding = Finding(
+            condition="gradient_noise", severity="WARN", param_name=param_name,
+            details={"condition_number": float("inf"), "shape": [64, 64]})
+        rx = Prescription(
+            name="spectral_denoise", description="Test spectral denoise",
+            risk="medium", finding=finding, action="spectral_denoise",
+            params={"energy_threshold": 0.99, "max_condition": 1000, "min_rank_ratio": 0.1})
+        result = apply_treatment(state_dict, rx)
+        assert result.success
+        assert "SVD failed" in result.description
+        assert not result.changed
+        assert torch.isnan(state_dict[param_name]).any()
 
     def test_apply_treatment_noop_for_good_tensor(self):
         """apply_treatment should not modify a well-conditioned tensor."""

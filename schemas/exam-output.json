@@ -15,7 +15,7 @@
         "source": {
           "type": "string",
           "description": "Model source type",
-          "enum": ["huggingface", "checkpoint", "safetensors", "unknown"]
+          "enum": ["huggingface", "checkpoint", "safetensors", "unknown", "onnx", "tensorrt", "composite"]
         },
         "num_params": {
           "type": "integer",

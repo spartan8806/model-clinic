@@ -12,6 +12,7 @@ Usage:
 
 import argparse
 import json
+import math
 import sys
 from collections import Counter
 
@@ -19,6 +20,7 @@ import torch
 
 from model_clinic._loader import load_state_dict, build_meta
 from model_clinic._health_score import compute_health_score, _grade
+from model_clinic._tools.diff import _json_safe
 from model_clinic.clinic import diagnose
 
 
@@ -104,19 +106,24 @@ def compare_models(sd_before, meta_before, sd_after, meta_after):
             modified.append({"name": name, "delta_norm": float("inf"), "shape_changed": True})
             continue
 
+        # Exact NaN-aware equality first: a NaN-involving change computes a
+        # NaN delta norm, which must not read as "unmodified".
+        if torch.allclose(a.float(), b.float(), rtol=0, atol=0, equal_nan=True):
+            continue
         delta = (b.float() - a.float()).norm().item()
+        if not math.isfinite(delta):
+            delta = float("inf")
         if delta > 1e-10:
             modified.append({"name": name, "delta_norm": delta, "shape_changed": False})
 
-    # Sort by delta_norm descending
+    # Sort by delta_norm descending (inf sentinels first)
     modified.sort(key=lambda x: x["delta_norm"], reverse=True)
 
     max_delta = modified[0]["delta_norm"] if modified else 0.0
     max_delta_name = modified[0]["name"] if modified else ""
-    avg_delta = (
-        sum(m["delta_norm"] for m in modified if not m["shape_changed"]) /
-        max(len([m for m in modified if not m["shape_changed"]]), 1)
-    )
+    finite_deltas = [m["delta_norm"] for m in modified
+                     if not m["shape_changed"] and math.isfinite(m["delta_norm"])]
+    avg_delta = sum(finite_deltas) / len(finite_deltas) if finite_deltas else 0.0
 
     return {
         "health_before": {
@@ -242,13 +249,13 @@ def main():
         output = dict(result)
         output["param_changes"] = {k: v for k, v in result["param_changes"].items()
                                     if k != "details"}
-        print(json.dumps(output, indent=2, default=str))
+        print(json.dumps(_json_safe(output), indent=2, default=str, allow_nan=False))
     else:
         print_compare(result, args.model_before, args.model_after)
 
     if args.export:
         with open(args.export, "w") as f:
-            json.dump(result, f, indent=2, default=str)
+            json.dump(_json_safe(result), f, indent=2, default=str, allow_nan=False)
         if not args.quiet:
             print(f"Exported to {args.export}")
 

@@ -131,6 +131,37 @@ class TestGraft:
             assert not torch.isnan(tensor).any(), f"NaN in merged {key}"
             assert not torch.isinf(tensor).any(), f"Inf in merged {key}"
 
+    def test_shape_mismatch_never_wins(self, tmp_path):
+        """A same-key tensor with a different shape must not enter the merge."""
+        sd_a = _make_healthy_sd()
+        sd_b = _make_healthy_sd()
+        # B's embed has a different hidden size — a different architecture.
+        sd_b["embed.weight"] = torch.randn(256, 32) * 0.02
+        path_a = tmp_path / "ckpt_a.pt"
+        path_b = tmp_path / "ckpt_b.pt"
+        torch.save(sd_a, str(path_a))
+        torch.save(sd_b, str(path_b))
+
+        merged, manifest = graft([str(path_a), str(path_b)])
+        assert merged["embed.weight"].shape == sd_a["embed.weight"].shape
+        assert manifest.summary["shape_mismatched_skipped"] >= 1
+
+    def test_module_level_shape_mismatch_falls_back_per_key(self, tmp_path):
+        sd_a = _make_healthy_sd()
+        sd_b = _make_healthy_sd()
+        sd_a["layers.0.attention.weight"] = torch.zeros(64, 64)  # dead in A
+        sd_b["layers.0.attention.weight"] = torch.randn(32, 64) * 0.02  # wrong shape in B
+        path_a = tmp_path / "ckpt_a.pt"
+        path_b = tmp_path / "ckpt_b.pt"
+        torch.save(sd_a, str(path_a))
+        torch.save(sd_b, str(path_b))
+
+        merged, manifest = graft_modules([str(path_a), str(path_b)], module_level=True)
+        # B is ineligible to win the layers.0 group (wrong-shaped attention
+        # weight), so A wins it whole and B's 32-row tensor never enters.
+        assert merged["layers.0.attention.weight"].shape == (64, 64)
+        assert manifest.summary["shape_mismatched_skipped"] >= 1
+
     def test_single_checkpoint(self, tmp_path):
         """Single checkpoint should return a copy of itself."""
         sd = _make_healthy_sd()

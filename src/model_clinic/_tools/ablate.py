@@ -8,6 +8,7 @@ Usage:
 
 import argparse
 import json
+import math
 
 import torch
 import torch.nn.functional as F
@@ -25,10 +26,35 @@ DEFAULT_PROMPTS = [
 ]
 
 
-def load_hf(path, device):
-    tokenizer = AutoTokenizer.from_pretrained(path, trust_remote_code=True)
+def _layer_at(model, layer_idx):
+    """The layer at ``layer_idx``, rejecting bool/non-int and out-of-range indices.
+
+    A negative index would otherwise silently ablate from the end of the model.
+    """
+    layers = model.model.layers
+    if type(layer_idx) is not int or not 0 <= layer_idx < len(layers):
+        raise ValueError(f"Layer index {layer_idx!r} is out of range for {len(layers)} layers.")
+    return layers[layer_idx]
+
+
+def _require_prompts(prompts):
+    if not prompts:
+        raise ValueError("At least one prompt is required for an ablation study.")
+    return prompts
+
+
+def _ppl_change(ppl, base_ppl):
+    """Perplexity delta that stays meaningful when either side is inf (inf - inf is NaN)."""
+    if ppl == base_ppl:
+        return 0.0
+    change = ppl - base_ppl
+    return change if not math.isnan(change) else math.inf
+
+
+def load_hf(path, device, trust_remote_code=False):
+    tokenizer = AutoTokenizer.from_pretrained(path, trust_remote_code=trust_remote_code)
     model = AutoModelForCausalLM.from_pretrained(
-        path, torch_dtype=torch.float32
+        path, torch_dtype=torch.float32, trust_remote_code=trust_remote_code
     ).to(device)
     return model, tokenizer
 
@@ -86,19 +112,29 @@ def eval_perplexity(model, tokenizer, device, prompts):
 
         with torch.no_grad():
             outputs = model(input_ids=encoded["input_ids"], labels=encoded["input_ids"])
-            total_loss += outputs.loss.item()
-            count += 1
+            loss = float(outputs.loss.item())
+        if not math.isfinite(loss):  # one broken prompt must not poison every score with NaN
+            continue
+        total_loss += loss
+        count += 1
 
-    avg_loss = total_loss / max(count, 1)
-    ppl = torch.exp(torch.tensor(avg_loss)).item()
-    return round(ppl, 2)
+    if not count:
+        return float("inf")
+    ppl = torch.exp(torch.tensor(total_loss / count)).item()
+    return round(ppl, 2) if math.isfinite(ppl) else float("inf")
 
 
 def ablate_heads(model, tokenizer, device, layer_idx, prompts):
     """Ablate each attention head in a layer."""
-    layer = model.model.layers[layer_idx]
+    _require_prompts(prompts)
+    layer = _layer_at(model, layer_idx)
     num_heads = model.config.num_attention_heads
-    head_dim = model.config.hidden_size // num_heads
+    hidden_size = model.config.hidden_size
+    if type(num_heads) is not int or num_heads < 1:
+        raise ValueError(f"num_attention_heads must be a positive integer, got {num_heads!r}.")
+    if type(hidden_size) is not int or hidden_size < num_heads:
+        raise ValueError(f"hidden_size must be at least num_attention_heads, got {hidden_size!r}.")
+    head_dim = hidden_size // num_heads
 
     print(f"  Baseline...")
     base_score, total, _ = eval_generation(model, tokenizer, device, prompts)
@@ -132,7 +168,7 @@ def ablate_heads(model, tokenizer, device, layer_idx, prompts):
         score, _, _ = eval_generation(model, tokenizer, device, prompts)
         ppl = eval_perplexity(model, tokenizer, device, prompts)
         impact = base_score - score
-        ppl_change = ppl - base_ppl
+        ppl_change = _ppl_change(ppl, base_ppl)
 
         results.append({
             "head": head_idx,
@@ -158,7 +194,10 @@ def ablate_heads(model, tokenizer, device, layer_idx, prompts):
 
 def ablate_neurons(model, tokenizer, device, layer_idx, prompts, top_n=20):
     """Ablate top-firing neurons in MLP."""
-    layer = model.model.layers[layer_idx]
+    _require_prompts(prompts)
+    if type(top_n) is not int or top_n < 1:
+        raise ValueError(f"top_n must be a positive integer, got {top_n!r}.")
+    layer = _layer_at(model, layer_idx)
 
     activations = []
     hook_data = {}
@@ -168,20 +207,32 @@ def ablate_neurons(model, tokenizer, device, layer_idx, prompts, top_n=20):
 
     hook = layer.mlp.register_forward_hook(hook_fn)
 
-    model.eval()
-    for prompt in prompts:
-        messages = [{"role": "user", "content": prompt}]
-        text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-        input_ids = tokenizer(text, return_tensors="pt")["input_ids"].to(device)
-        with torch.no_grad():
-            model(input_ids=input_ids)
-        activations.append(hook_data["act"].squeeze(0))
+    try:
+        model.eval()
+        for prompt in prompts:
+            messages = [{"role": "user", "content": prompt}]
+            text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+            input_ids = tokenizer(text, return_tensors="pt")["input_ids"].to(device)
+            hook_data.pop("act", None)
+            with torch.no_grad():
+                model(input_ids=input_ids)
+            if "act" not in hook_data:
+                raise ValueError("The MLP hook never fired; cannot collect neuron activations.")
+            activations.append(hook_data["act"].squeeze(0))
+    finally:
+        hook.remove()
 
-    hook.remove()
-
+    if not activations:
+        raise ValueError("No neuron activations were collected.")
     all_acts = torch.cat(activations, dim=0)
-    neuron_max = all_acts.abs().max(dim=0).values
-    top_indices = neuron_max.argsort(descending=True)[:top_n]
+    if all_acts.dim() != 2 or all_acts.shape[0] == 0:
+        raise ValueError("Neuron activations contain no tokens to rank.")
+    # torch.argsort puts NaN first when descending; a NaN activation is not a top neuron.
+    clean_acts = torch.nan_to_num(all_acts, nan=0.0, posinf=1e30, neginf=-1e30)
+    neuron_max = clean_acts.abs().max(dim=0).values
+    down_width = layer.mlp.down_proj.weight.shape[1]
+    top_indices = [int(i) for i in neuron_max.argsort(descending=True)[:top_n].tolist()
+                   if int(i) < down_width]
 
     print(f"  Baseline...")
     base_score, total, _ = eval_generation(model, tokenizer, device, prompts)
@@ -192,9 +243,8 @@ def ablate_neurons(model, tokenizer, device, layer_idx, prompts, top_n=20):
     results = []
     down_proj = layer.mlp.down_proj
 
-    for rank, neuron_idx in enumerate(top_indices):
-        n = neuron_idx.item()
-        max_act = neuron_max[n].item()
+    for rank, n in enumerate(top_indices):
+        max_act = float(neuron_max[n].item())
 
         saved_col = down_proj.weight.data[:, n].clone()
 
@@ -204,7 +254,7 @@ def ablate_neurons(model, tokenizer, device, layer_idx, prompts, top_n=20):
         score, _, _ = eval_generation(model, tokenizer, device, prompts)
         ppl = eval_perplexity(model, tokenizer, device, prompts)
         impact = base_score - score
-        ppl_change = ppl - base_ppl
+        ppl_change = _ppl_change(ppl, base_ppl)
 
         results.append({
             "rank": rank,
@@ -227,6 +277,7 @@ def ablate_neurons(model, tokenizer, device, layer_idx, prompts, top_n=20):
 
 def ablate_layers(model, tokenizer, device, prompts):
     """Ablate entire layers."""
+    _require_prompts(prompts)
     num_layers = len(model.model.layers)
 
     print(f"  Baseline...")
@@ -251,7 +302,7 @@ def ablate_layers(model, tokenizer, device, prompts):
         score, _, _ = eval_generation(model, tokenizer, device, prompts)
         ppl = eval_perplexity(model, tokenizer, device, prompts)
         impact = base_score - score
-        ppl_change = ppl - base_ppl
+        ppl_change = _ppl_change(ppl, base_ppl)
 
         hook.remove()
 
@@ -272,7 +323,9 @@ def ablate_layers(model, tokenizer, device, prompts):
 def main():
     parser = argparse.ArgumentParser(description="Ablation study")
     parser.add_argument("--model", default="Qwen/Qwen2.5-0.5B-Instruct", help="Model")
-    parser.add_argument("--hf", action="store_true", help="Load as HF model")
+    parser.add_argument("--hf", action="store_true", help="Load as HF model (checkpoint files need it)")
+    parser.add_argument("--trust-remote-code", action="store_true",
+                        help="Execute custom code from the model repo (only for repos you trust)")
     parser.add_argument("--heads", action="store_true", help="Ablate attention heads")
     parser.add_argument("--neurons", action="store_true", help="Ablate MLP neurons")
     parser.add_argument("--layers", action="store_true", help="Ablate entire layers")
@@ -282,6 +335,10 @@ def main():
     parser.add_argument("--export", type=str, default=None, help="Export to JSON")
     args = parser.parse_args()
 
+    if not args.hf and args.model.lower().endswith((".pt", ".pth", ".bin", ".safetensors")):
+        parser.error("ablate loads a runnable HF model; pass --hf with a model id or folder, "
+                     "not a bare checkpoint file")
+
     device = device_auto()
     prompts = args.prompts or DEFAULT_PROMPTS
 
@@ -289,7 +346,7 @@ def main():
     print(f"Model: {args.model}")
     print(f"Prompts: {len(prompts)}")
 
-    model, tokenizer = load_hf(args.model, device)
+    model, tokenizer = load_hf(args.model, device, trust_remote_code=args.trust_remote_code)
     model.eval()
 
     all_results = {}

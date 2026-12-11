@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="workspace-key" content="WORKSPACE_KEY">
+  <title>Model Clinic — Live Token Trace</title>
+  <link rel="stylesheet" href="/common.css">
+  <link rel="stylesheet" href="/trace.css">
+  <link rel="stylesheet" href="/models.css">
+  <script defer src="/common.js"></script>
+  <script defer src="/models.js"></script>
+  <script defer src="/trace.js"></script>
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="/"><span aria-hidden="true">◈</span> Model Clinic <small>Live token trace</small></a>
+  <nav aria-label="Workspaces"><a href="/">Embedding graph</a><a href="/trace" aria-current="page">Live trace</a><a href="/step">Layer stepper</a><a href="/chat">Long chats</a></nav>
+  <div id="badge" class="badge">Connecting…</div>
+  <div id="model-menu"></div>
+</header>
+
+<div class="app">
+  <aside class="setup" aria-label="Run settings">
+    <form id="run-form">
+      <div id="active-model-card" class="model-card">
+        <div class="model-card-head">
+          <span class="model-card-label">Active model</span>
+          <button class="btn" id="choose-model-btn" type="button">Choose model…</button>
+        </div>
+        <div id="active-model-name" class="model-card-name">No model selected</div>
+        <div id="active-model-meta" class="model-card-meta">Pick a model locally or on the configured SSH host to start</div>
+      </div>
+      <label for="runtime" hidden>Model runtime</label>
+      <select id="runtime" hidden></select>
+      <details id="manual-hf" class="manual-hf">
+        <summary>Manual HF path / ID</summary>
+        <div id="source-row">
+          <label for="source">Checkpoint folder or HF model ID</label>
+          <input id="source" placeholder="./models/Qwen3-0.6B" autocomplete="off">
+        </div>
+      </details>
+      <label for="prompt">Prompt</label>
+      <textarea id="prompt" rows="6" required placeholder="A bat and a ball cost $1.10 in total…"></textarea>
+      <div class="row">
+        <div><label for="mode">Format</label>
+          <select id="mode"><option value="chat">Chat template</option><option value="raw">Raw text</option></select></div>
+        <div><label for="thinking">Thinking</label>
+          <select id="thinking" title="Default leaves the template alone. Off disables thinking. A level turns thinking on at that effort.">
+            <option value="default">Default</option>
+            <option value="off">Off</option>
+            <option value="on">On</option>
+          </select></div>
+      </div>
+      <div class="row">
+        <div><label for="max-tokens">Max new tokens</label><input id="max-tokens" type="number" min="-1" value="1024" title="Any positive token count, or -1 for unlimited"></div>
+        <div><label for="topk">Alternatives</label><input id="topk" type="number" min="1" max="20" value="8"></div>
+      </div>
+      <div class="row">
+        <div><label for="temperature">Temperature</label><input id="temperature" type="number" min="0" max="5" step="0.05" placeholder="default"></div>
+        <div><label for="seed">Seed</label><input id="seed" type="number" min="0" placeholder="random"></div>
+      </div>
+      <div class="row">
+        <div><label for="top-p">Top-p</label><input id="top-p" type="number" min="0" max="1" step="0.01" placeholder="default"></div>
+        <div class="check" id="lens-row"><label><input id="lens" type="checkbox"> Logit lens</label></div>
+      </div>
+      <div id="steer-controls">
+        <div class="row">
+          <div><label for="steer-path">Steering vector (.pt)</label><input id="steer-path" type="text" placeholder="none" title="Vector file built with model-clinic steer-build. Applies strength x vector to decoder layer outputs during generation (transformers only)."></div>
+        </div>
+        <div class="row">
+          <div><label for="steer-layers">Steer layers</label><input id="steer-layers" type="text" placeholder="last" title="Comma-separated decoder layer indexes, e.g. 10,11. Blank means the last layer."></div>
+          <div><label for="steer-strength">Steer strength</label><input id="steer-strength" type="number" step="0.1" placeholder="1.0" title="Multiplier for the steering vector. 0 disables the effect."></div>
+        </div>
+        <div class="row">
+          <div><label for="anomaly-factor">Anomaly stop factor</label><input id="anomaly-factor" type="number" step="0.1" min="1" placeholder="off" title="Stop generation when a token's entropy exceeds this factor times the median entropy of the previous 16 tokens (transformers only)."></div>
+          <div class="check"><label><input id="anomaly-pause" type="checkbox"> Pause on anomaly</label></div>
+        </div>
+      </div>
+      <div class="buttons">
+        <button class="btn primary" id="start" type="submit">Start</button>
+        <button class="btn danger" id="stop" type="button" disabled>Stop</button>
+      </div>
+    </form>
+    <section class="measured">
+      <h2>What this run measures</h2>
+      <dl id="measured"><dt>—</dt><dd>Start a run to see what the backend reports.</dd></dl>
+    </section>
+    <section class="files">
+      <button class="btn primary" id="open-graph" type="button" disabled title="Plot this trace on the Embedding Graph and edit thoughts">Follow on Graph</button>
+      <button class="btn" id="export" type="button" disabled>Export JSON</button>
+      <label class="btn" for="import">Open JSON…</label>
+      <input id="import" type="file" accept="application/json,.json" hidden>
+    </section>
+  </aside>
+
+  <main class="stream" aria-label="Token stream">
+    <div class="toolbar">
+      <button class="btn toggle" id="follow" type="button" aria-pressed="true" title="Keep the newest token in view">Auto-scroll</button>
+      <button class="btn toggle" id="pause" type="button" aria-pressed="false" title="Freeze the view; tokens keep arriving in the background">Pause view</button>
+      <button class="btn danger" id="anomaly-resume" type="button" hidden title="Generation is paused on an anomaly; resume it">Resume</button>
+      <span class="sep"></span>
+      <label for="color">Color</label>
+      <select id="color"><option value="phase">Phase only</option><option value="prob" selected>Confidence</option><option value="entropy">Entropy</option></select>
+      <label for="layout">Layout</label>
+      <select id="layout"><option value="split">Side by side</option><option value="stack">Stacked</option></select>
+      <span class="sep"></span>
+      <input id="search" type="search" placeholder="Search text or #id" autocomplete="off" aria-label="Search tokens">
+      <select id="jump-kind" aria-label="Jump target">
+        <option value="match">Search matches</option>
+        <option value="low">Low confidence</option>
+        <option value="high">High entropy</option>
+        <option value="alt">Not the top choice</option>
+      </select>
+      <button class="btn" id="prev" type="button" title="Previous (Shift+N)">◀</button>
+      <button class="btn" id="next" type="button" title="Next (N)">▶</button>
+      <span id="jump-count" class="muted"></span>
+      <details class="thresholds"><summary>Thresholds</summary>
+        <label>Low confidence: p &lt; <input id="low-p" type="number" min="0" max="1" step="0.05" value="0.5"></label>
+        <label>High entropy: H &gt; <input id="high-h" type="number" min="0" step="0.1" value="1.5"> nats</label>
+      </details>
+    </div>
+    <div id="stats" class="stats"></div>
+    <details id="prompt-pane" class="prompt-pane">
+      <summary>Prompt tokens <span id="prompt-count" class="muted"></span></summary>
+      <div id="prompt-tokens" class="tokens"></div>
+    </details>
+    <div id="panes" class="panes split color-prob">
+      <section class="pane thinking" aria-label="Thinking tokens">
+        <h2><span class="dot"></span>Thinking <span id="thinking-count" class="muted"></span></h2>
+        <div id="thinking-tokens" class="tokens" tabindex="0"></div>
+      </section>
+      <section class="pane answer" aria-label="Answer tokens">
+        <h2><span class="dot"></span>Answer <span id="answer-count" class="muted"></span></h2>
+        <div id="answer-tokens" class="tokens" tabindex="0"></div>
+      </section>
+    </div>
+    <div class="legend" id="legend"></div>
+  </main>
+
+  <aside class="inspector" aria-label="Token details">
+    <h2>Token details <span id="pin" class="muted"></span></h2>
+    <div id="inspector"><p class="muted">Hover a token to preview it. Click to pin. Esc unpins.</p></div>
+  </aside>
+</div>
+<footer><span id="dot" class="status-dot"></span><span id="status" role="status">Loading…</span></footer>
+</body>
+</html>

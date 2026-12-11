@@ -9,13 +9,15 @@ Handles:
 - TensorRT engine files (requires: tensorrt; weight extraction limited)
 """
 
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 import torch
 
 from model_clinic._types import ModelMeta
-from model_clinic._utils import device_auto, infer_model_shape
+from model_clinic._utils import device_auto, infer_model_shape, require_model_weights
 
 # File extensions for format detection
 _PYTORCH_EXTS = {".pt", ".pth", ".bin"}
@@ -39,7 +41,7 @@ def _is_hf_model(path):
 
 def _is_safetensors(path):
     """Check if path is a safetensors file."""
-    return str(path).endswith(".safetensors")
+    return Path(path).suffix.lower() == ".safetensors"
 
 
 def _load_safetensors(path):
@@ -120,10 +122,15 @@ def load_tensorrt(path: str) -> dict:
     # We record binding shapes as 1-D int64 tensors so that basic metadata
     # checks (num_tensors, shape info) are still useful.
     meta = {}
-    num_bindings = engine.num_bindings
-    for i in range(num_bindings):
-        name = engine.get_binding_name(i)
-        shape = tuple(engine.get_binding_shape(i))
+    if hasattr(engine, "num_io_tensors"):
+        # TensorRT 10+ API (the binding API was removed in TRT 10).
+        names = [engine.get_io_tensor_name(i) for i in range(engine.num_io_tensors)]
+        shapes = [tuple(engine.get_tensor_shape(name)) for name in names]
+    else:
+        # TensorRT 8/9 legacy binding API.
+        names = [engine.get_binding_name(i) for i in range(engine.num_bindings)]
+        shapes = [tuple(engine.get_binding_shape(i)) for i in range(engine.num_bindings)]
+    for name, shape in zip(names, shapes):
         # Store shape as a tensor for compatibility with build_meta
         meta[f"binding/{name}/shape"] = torch.tensor(list(shape), dtype=torch.int64)
 
@@ -187,6 +194,28 @@ def _extract_generic_params(checkpoint):
     return sd, {}
 
 
+def _torch_load_safe(path):
+    """torch.load with ``weights_only=True``.
+
+    A failed safe load used to fall back to ``weights_only=False``, which is
+    pickle code execution on an untrusted checkpoint. That fallback now
+    requires the explicit opt-in env var ``MODEL_CLINIC_ALLOW_UNSAFE_PICKLE=1``
+    (only for checkpoints from a source you fully trust).
+    """
+    if os.environ.get("MODEL_CLINIC_ALLOW_UNSAFE_PICKLE") == "1":
+        return torch.load(path, map_location="cpu", weights_only=False)
+    try:
+        return torch.load(path, map_location="cpu", weights_only=True)
+    except Exception as error:
+        raise RuntimeError(
+            f"Could not safely load {path} with weights_only=True ({error}). "
+            "The checkpoint may contain pickled Python objects beyond tensors. "
+            "Re-save it from a trusted source with torch.save(tensor_dict) or "
+            "safetensors, or — only if you fully trust this file — set "
+            "MODEL_CLINIC_ALLOW_UNSAFE_PICKLE=1 to allow pickle loading."
+        ) from error
+
+
 def load_state_dict(path, hf=False):
     """Load parameters from any supported format.
 
@@ -200,6 +229,13 @@ def load_state_dict(path, hf=False):
     Returns:
         (state_dict, meta_dict): Flat dict of name->Tensor, plus metadata.
     """
+    state_dict, meta = _read_state_dict(path, hf)
+    if meta.get("source") != "tensorrt":
+        require_model_weights(state_dict)
+    return state_dict, meta
+
+
+def _read_state_dict(path, hf):
     # Auto-detect HF
     if hf or _is_hf_model(path):
         from transformers import AutoModelForCausalLM
@@ -245,10 +281,7 @@ def load_state_dict(path, hf=False):
         raise FileNotFoundError(f"Checkpoint not found: {path}")
 
     # PyTorch checkpoint — try weights_only=True first (safer, avoids segfaults on Python 3.14+)
-    try:
-        checkpoint = torch.load(path, map_location="cpu", weights_only=True)
-    except Exception:
-        checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+    checkpoint = _torch_load_safe(path)
 
     # Composite format (multiple named state dicts)
     if isinstance(checkpoint, dict) and checkpoint.get("model_type") in ("ATLESQwen", "composite"):
@@ -263,8 +296,11 @@ def load_state_dict(path, hf=False):
     raise ValueError(f"Unsupported checkpoint format: {type(checkpoint)}")
 
 
-def load_model(path, hf=False, device=None):
+def load_model(path, hf=False, device=None, trust_remote_code=False):
     """Load a full model + tokenizer for generation testing.
+
+    ``trust_remote_code`` defaults to False: only pass True for a model repo
+    whose custom code you have reviewed, since it executes that code.
 
     Returns:
         (model, tokenizer, device_str)
@@ -274,9 +310,9 @@ def load_model(path, hf=False, device=None):
     device = device or device_auto()
 
     if hf or _is_hf_model(path):
-        tokenizer = AutoTokenizer.from_pretrained(path, trust_remote_code=True)
+        tokenizer = AutoTokenizer.from_pretrained(path, trust_remote_code=trust_remote_code)
         model = AutoModelForCausalLM.from_pretrained(
-            path, torch_dtype=torch.float32
+            path, torch_dtype=torch.float32, trust_remote_code=trust_remote_code
         ).to(device)
         model.eval()
         return model, tokenizer, device
@@ -305,35 +341,122 @@ def build_meta(state_dict, source="unknown", extra=None):
     )
 
 
-def save_state_dict(state_dict, original_path, output_path):
+def _tensor_differs(new, old) -> bool:
+    """True when *new* is not exactly *old* (NaN-aware for float tensors)."""
+    if not (isinstance(new, torch.Tensor) and isinstance(old, torch.Tensor)):
+        return new is not old and new != old
+    if new.shape != old.shape or new.dtype != old.dtype:
+        return True
+    if new.is_floating_point() or new.is_complex():
+        return not torch.allclose(new, old, rtol=0, atol=0, equal_nan=True)
+    return not torch.equal(new, old)
+
+
+def save_state_dict(state_dict, original_path, output_path, *, hf=False):
     """Save modified state dict back into the original checkpoint format.
 
-    Reloads the original checkpoint and patches in modified tensors.
-    """
-    if _is_hf_model(original_path):
-        torch.save(state_dict, output_path)
-        return
+    Returns the number of tensors actually changed relative to the original
+    checkpoint. A ``.safetensors`` output saves named weights, preserving
+    file metadata from a Safetensors original. A PyTorch-to-PyTorch save
+    also preserves the checkpoint wrapper. For a HuggingFace original, a
+    suffix-less output path saves a full HF folder via ``save_pretrained``,
+    and any other output (e.g. ``.pt``) saves the bare state dict —
+    reloading that needs the model class, as before.
 
+    Raises ValueError when *output_path* is the same file/folder as the
+    original: saves never overwrite their source in place.
+    """
     try:
-        checkpoint = torch.load(original_path, map_location="cpu", weights_only=True)
-    except Exception:
-        checkpoint = torch.load(original_path, map_location="cpu", weights_only=False)
+        same = Path(original_path).resolve() == Path(output_path).resolve()
+    except OSError:
+        same = str(original_path) == str(output_path)
+    if same:
+        raise ValueError(
+            "Output path must differ from the source checkpoint; "
+            "refusing to overwrite it in place.")
+
+    patched = 0
+    metadata = None
+    if _is_safetensors(original_path):
+        from safetensors import safe_open
+
+        state_dict = dict(state_dict)
+        with safe_open(str(original_path), framework="pt") as original:
+            metadata = original.metadata()
+            for key in original.keys():
+                if key not in state_dict:
+                    state_dict[key] = original.get_tensor(key)
+                elif _tensor_differs(state_dict[key], original.get_tensor(key)):
+                    patched += 1
+
+    if _is_safetensors(output_path):
+        from safetensors.torch import save_file
+
+        weights = {k: v for k, v in state_dict.items() if isinstance(v, torch.Tensor)}
+        # The format stores each named tensor independently, including tied weights.
+        storage_seen = set()
+        for key, weight in weights.items():
+            value = weight.detach().cpu().contiguous()
+            storage = value.untyped_storage().data_ptr()
+            weights[key] = value.clone() if storage in storage_seen else value
+            storage_seen.add(storage)
+        # Build the entire file before replacing a possibly memory-mapped input.
+        with tempfile.NamedTemporaryFile(dir=Path(output_path).parent, delete=False) as temp:
+            temp_path = Path(temp.name)
+        try:
+            save_file(weights, str(temp_path), metadata=metadata)
+            os.replace(temp_path, output_path)
+        finally:
+            temp_path.unlink(missing_ok=True)
+        return patched
+
+    if _is_safetensors(original_path):
+        torch.save(state_dict, output_path)
+        return patched
+
+    if hf or _is_hf_model(original_path):
+        if Path(output_path).suffix == "":
+            from transformers import AutoModelForCausalLM
+
+            model = AutoModelForCausalLM.from_pretrained(original_path, torch_dtype=torch.float32)
+            orig_sd = model.state_dict()
+            patched = sum(
+                1 for k, v in state_dict.items()
+                if k not in orig_sd or _tensor_differs(v, orig_sd[k]))
+            model.load_state_dict(state_dict, strict=False)
+            model.save_pretrained(str(output_path))
+            del model
+        else:
+            orig_sd, _meta = load_state_dict(original_path, hf=hf)
+            patched = sum(
+                1 for k, v in state_dict.items()
+                if k not in orig_sd or _tensor_differs(v, orig_sd[k]))
+            torch.save(state_dict, output_path)
+        return patched
+
+    checkpoint = _torch_load_safe(original_path)
     patched = 0
 
     for name, tensor in state_dict.items():
         # Direct top-level tensor
         if name in checkpoint and isinstance(checkpoint[name], torch.Tensor):
+            if _tensor_differs(tensor, checkpoint[name]):
+                patched += 1
             checkpoint[name] = tensor
-            patched += 1
             continue
 
         # Inside known dict sections
+        patched_here = False
         for section_key in ["model_state_dict", "state_dict"]:
             if section_key in checkpoint and isinstance(checkpoint[section_key], dict):
                 if name in checkpoint[section_key]:
+                    if _tensor_differs(tensor, checkpoint[section_key][name]):
+                        patched += 1
                     checkpoint[section_key][name] = tensor
-                    patched += 1
+                    patched_here = True
                     break
+        if patched_here:
+            continue  # already patched above; do not recount via composite path
 
         # Composite "section/key" format
         parts = name.split("/", 1)
@@ -343,14 +466,18 @@ def save_state_dict(state_dict, original_path, output_path):
                 subparts = parts[1].split("/", 1)
                 if len(subparts) == 2 and subparts[0] in section:
                     if isinstance(section[subparts[0]], dict):
+                        if subparts[1] not in section[subparts[0]] or _tensor_differs(
+                                tensor, section[subparts[0]][subparts[1]]):
+                            patched += 1
                         section[subparts[0]][subparts[1]] = tensor
-                        patched += 1
                     else:
+                        if parts[1] not in section or _tensor_differs(tensor, section[parts[1]]):
+                            patched += 1
                         section[parts[1]] = tensor
-                        patched += 1
                 else:
+                    if parts[1] not in section or _tensor_differs(tensor, section[parts[1]]):
+                        patched += 1
                     section[parts[1]] = tensor
-                    patched += 1
 
     torch.save(checkpoint, output_path)
     return patched

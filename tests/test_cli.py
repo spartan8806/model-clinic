@@ -174,3 +174,20 @@ class TestCLI:
             capture_output=True, text=True, timeout=180, **_RUN_KWARGS,
         )
         assert result.returncode == 0
+
+    def test_cli_valueerror_is_clean_exit(self, monkeypatch, capsys):
+        """cli.main converts ValueError (validation) into exit 1, no traceback."""
+        import pytest
+
+        from model_clinic import cli
+
+        def boom():
+            raise ValueError("bad input")
+
+        monkeypatch.setattr(cli, "_dispatch", boom)
+        with pytest.raises(SystemExit) as exc:
+            cli.main()
+        assert exc.value.code == 1
+        err = capsys.readouterr().err
+        assert "model-clinic: error: bad input" in err
+        assert "Traceback" not in err

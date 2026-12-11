@@ -297,14 +297,21 @@ class TestAutopsyCLI:
             capture_output=True, text=True, timeout=180, **_RUN_KWARGS,
         )
         assert result.returncode == 0, result.stderr
-        # Output may contain loading lines before JSON — find the JSON object
-        stdout = result.stdout.strip()
-        # Find the start of the JSON block
-        json_start = stdout.find("{")
-        assert json_start != -1, f"No JSON found in: {stdout[:200]}"
-        data = json.loads(stdout[json_start:])
+        data = json.loads(result.stdout)
         assert "score" in data
         assert "findings" in data
+
+    def test_redirect_has_json_for_stdout_and_export(self, tmp_path, monkeypatch, capsys):
+        from model_clinic._tools.autopsy import main
+
+        path = self._save_sick_checkpoint(tmp_path)
+        export = tmp_path / "redirect.json"
+        monkeypatch.setattr(sys, "argv", ["autopsy", path, "--threshold", "0",
+                                         "--json", "--export", str(export)])
+        main()
+        output = json.loads(capsys.readouterr().out)
+        assert output == json.loads(export.read_text())
+        assert output["redirect"] is True and output["score"] >= output["threshold"]
 
     def test_autopsy_cli_redirect_on_healthy_threshold(self, tmp_path):
         """Autopsy with --threshold 101 should always run (never redirect)."""
@@ -346,10 +353,7 @@ class TestAutopsyCLI:
             capture_output=True, text=True, timeout=180, **_RUN_KWARGS,
         )
         assert result.returncode == 0, result.stderr
-        stdout = result.stdout.strip()
-        json_start = stdout.find("{")
-        assert json_start != -1
-        data = json.loads(stdout[json_start:])
+        data = json.loads(result.stdout)
         assert "suggestions" in data
         assert isinstance(data["suggestions"], list)
 
@@ -367,8 +371,6 @@ class TestAutopsyCLI:
             capture_output=True, text=True, timeout=180, **_RUN_KWARGS,
         )
         assert result.returncode == 0, result.stderr
-        stdout = result.stdout.strip()
-        json_start = stdout.find("{")
-        data = json.loads(stdout[json_start:])
+        data = json.loads(result.stdout)
         names = [s["tensor_name"] for s in data["suggestions"]]
         assert "very_sparse.weight" in names

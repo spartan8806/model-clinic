@@ -1,8 +1,9 @@
 """HTML report generator for model-clinic.
 
 Produces a self-contained HTML file with inline CSS and inline SVG
-visualizations. No external dependencies, no JavaScript — just a
-static diagnostic report.
+visualizations. No external dependencies. The default report is static;
+``interactive=True`` adds one inline script for filter/sort controls
+(no external requests either way).
 """
 
 import math
@@ -13,6 +14,21 @@ from datetime import datetime
 import torch
 
 from model_clinic._references import get_references
+
+
+def _safe_score(score):
+    """Clamp a health score to [0, 100] for display/geometry.
+
+    NaN maps to 0 (``max(0, min(100, nan))`` would otherwise yield 100,
+    rendering a NaN score as a full green gauge); +/-inf clamp to the
+    nearest bound. Normal int/float inputs pass through unchanged.
+    """
+    if isinstance(score, float) and math.isnan(score):
+        return 0
+    try:
+        return max(0, min(100, score))
+    except TypeError:
+        return 0
 
 
 def _score_color(score):
@@ -52,8 +68,9 @@ def _fmt(n, decimals=2):
 
 
 def _esc(text):
-    """Escape HTML entities."""
-    return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    """Escape HTML entities, including quotes (values land in attributes)."""
+    return (str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            .replace('"', "&quot;").replace("'", "&#39;"))
 
 
 # ---------------------------------------------------------------------------
@@ -73,6 +90,13 @@ def _svg_histogram(values, width=200, height=80, bins=30, color="#4caf50"):
     Returns:
         An SVG string, or an empty string if values is empty.
     """
+    if not values:
+        return ""
+
+    # Non-finite weights (NaN/Inf in the checkpoint) cannot be binned:
+    # min/max with NaN is order-dependent and int(nan) raises. Drop them;
+    # the debug section still reports NaN/Inf counts.
+    values = [v for v in values if math.isfinite(v)]
     if not values:
         return ""
 
@@ -147,7 +171,11 @@ def _svg_norm_bars(norm_data, width=400, height=None):
     if height is None:
         height = row_h * len(norm_data) + gap
 
-    max_val = max(abs(v) for _, v in norm_data) if norm_data else 1.0
+    # Scale from finite values only: a NaN/Inf norm mean (e.g. from an
+    # empty or NaN-containing norm tensor) must not poison scale_ref,
+    # which would emit width/x="nan" for every bar.
+    finite_abs = [abs(v) for _, v in norm_data if math.isfinite(v)]
+    max_val = max(finite_abs) if finite_abs else 1.0
     if max_val == 0:
         max_val = 1.0
     # Scale so that 1.0 occupies half the bar area
@@ -156,10 +184,13 @@ def _svg_norm_bars(norm_data, width=400, height=None):
     rows = []
     for i, (name, val) in enumerate(norm_data):
         y = i * row_h + gap
-        bar_len = (abs(val) / scale_ref) * bar_area_w
+        # Non-finite mean: zero-width bar (geometry stays finite); the
+        # numeric label below still shows the raw nan/inf value as text.
+        geom_val = val if math.isfinite(val) else 0.0
+        bar_len = (abs(geom_val) / scale_ref) * bar_area_w
 
         # Color: green near 1.0, yellow when drifting, red when far
-        drift = abs(val - 1.0)
+        drift = abs(geom_val - 1.0)
         if drift < 0.1:
             bar_color = "#4caf50"
         elif drift < 0.5:
@@ -380,7 +411,11 @@ def _svg_before_after_bars(before_scores, after_scores, width=400, height=200):
         y_base = padding_top + i * group_h
         before_val = before_scores.get(cat, 0)
         after_val = after_scores.get(cat, 0)
-        delta = after_val - before_val
+        # Geometry/delta/color use clamped scores so +inf cannot emit
+        # width="inf"; <title> text still shows the raw values.
+        safe_before = _safe_score(before_val)
+        safe_after = _safe_score(after_val)
+        delta = safe_after - safe_before
 
         # Category label
         elements.append(
@@ -390,7 +425,7 @@ def _svg_before_after_bars(before_scores, after_scores, width=400, height=200):
         )
 
         # Before bar (grey)
-        bw = max(0, (before_val / 100.0) * bar_area_w)
+        bw = max(0, (safe_before / 100.0) * bar_area_w)
         elements.append(
             f'<rect x="{padding_left}" y="{y_base + 2}" '
             f'width="{bw:.1f}" height="{bar_h:.1f}" '
@@ -399,8 +434,8 @@ def _svg_before_after_bars(before_scores, after_scores, width=400, height=200):
         )
 
         # After bar (colored by score)
-        aw = max(0, (after_val / 100.0) * bar_area_w)
-        after_color = _score_color(after_val)
+        aw = max(0, (safe_after / 100.0) * bar_area_w)
+        after_color = _score_color(safe_after)
         elements.append(
             f'<rect x="{padding_left}" y="{y_base + bar_h + 4}" '
             f'width="{aw:.1f}" height="{bar_h:.1f}" '
@@ -643,7 +678,7 @@ def _svg_gauge(score, size=120):
     Returns:
         An SVG string.
     """
-    score = max(0, min(100, score))
+    score = _safe_score(score)
     cx = size / 2
     cy = size / 2
     r = size * 0.38
@@ -957,6 +992,8 @@ def _svg_mri_rank_heatmap(mri_results, width=600, cell_size=18):
     height = rows_count * (cell_size + 2) + 30
 
     def _ru_color(ru):
+        if not (isinstance(ru, (int, float)) and ru == ru and abs(ru) != float("inf")):
+            return "#9e9e9e"  # unknown / SVD-failed: grey, not alarming red
         if ru >= 0.8:
             return "#4caf50"
         if ru >= 0.5:
@@ -980,8 +1017,15 @@ def _svg_mri_rank_heatmap(mri_results, width=600, cell_size=18):
         x = col * (cell_size + 2)
         y = row * (cell_size + 2)
         color = _ru_color(lr.rank_utilization)
+        if getattr(lr, "svd_failed", False) or not (
+                isinstance(lr.rank_utilization, (int, float))
+                and lr.rank_utilization == lr.rank_utilization
+                and abs(lr.rank_utilization) != float("inf")):
+            util_text = "util=n/a (SVD failed)"
+        else:
+            util_text = f"util={lr.rank_utilization:.0%}"
         title = (f"{lr.name}: rank {lr.numerical_rank}/{min(lr.shape)}, "
-                 f"util={lr.rank_utilization:.0%}")
+                 f"{util_text}")
         rects.append(
             f'<rect x="{x}" y="{y}" width="{cell_size}" height="{cell_size}" '
             f'fill="{color}" rx="2"><title>{title}</title></rect>'
@@ -1038,13 +1082,14 @@ def generate_report(state_dict, findings, prescriptions, health_score,
     # Category bars
     cat_html = ""
     for cat_name, cat_score in health_score.categories.items():
-        cc = _score_color(cat_score)
+        cat_display = _safe_score(cat_score)
+        cc = _score_color(cat_display)
         cat_html += (
             f'<div class="cat-row">'
             f'<span class="cat-label">{_esc(cat_name)}</span>'
             f'<div class="cat-bar"><div class="cat-fill" '
-            f'style="width:{cat_score}%;background:{cc}"></div></div>'
-            f'<span class="cat-score" style="color:{cc}">{cat_score}</span>'
+            f'style="width:{cat_display}%;background:{cc}"></div></div>'
+            f'<span class="cat-score" style="color:{cc}">{cat_display}</span>'
             f'</div>\n'
         )
 
@@ -1108,13 +1153,13 @@ def generate_report(state_dict, findings, prescriptions, health_score,
         before_sd = getattr(compare_data, 'before_sd', None)
         after_sd = getattr(compare_data, 'after_sd', None)
         if before_sd is not None and after_sd is not None:
-            gate_svg = _build_gate_evolution_svg(before_sd, after_sd, width=600)
+            gate_count = sum(
+                1 for name, t in {**before_sd, **after_sd}.items()
+                if isinstance(t, torch.Tensor) and "gate" in name.lower() and t.numel() == 1
+            )
+            gate_h = max(200, 60 * gate_count + 44)
+            gate_svg = _build_gate_evolution_svg(before_sd, after_sd, width=600, height=gate_h)
             if gate_svg:
-                gate_h = max(200, 60 * sum(
-                    1 for name, t in {**before_sd, **after_sd}.items()
-                    if isinstance(t, torch.Tensor) and "gate" in name.lower() and t.numel() == 1
-                ) + 44)
-                gate_svg = _build_gate_evolution_svg(before_sd, after_sd, width=600, height=gate_h)
                 compare_section += (
                     f'\n<h2>Gate Evolution</h2>\n'
                     f'<div class="viz-container">{gate_svg}</div>\n'

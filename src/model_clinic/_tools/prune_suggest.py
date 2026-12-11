@@ -14,11 +14,38 @@ Usage:
 
 import argparse
 import json
+import math
+import sys
 
 import torch
 
 
 # ── Analysis helpers ──────────────────────────────────────────────────────
+
+
+def _json_safe(value):
+    """Recursively replace non-finite floats (NaN/Infinity) with strings,
+    so exports stay valid JSON for strict parsers."""
+    if isinstance(value, float):
+        if math.isnan(value):
+            return "NaN"
+        if math.isinf(value):
+            return "Infinity" if value > 0 else "-Infinity"
+        return value
+    if isinstance(value, dict):
+        return {k: _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    return value
+
+
+def _is_analysable(tensor):
+    """Dense, materialised tensors only.
+
+    Sparse tensors break several dense ops used below (abs< threshold,
+    slicing), and meta tensors have no values to analyse at all.
+    """
+    return tensor.layout == torch.strided and tensor.device.type != "meta"
 
 
 def _rank_utilization(tensor, max_dim=256):
@@ -27,26 +54,35 @@ def _rank_utilization(tensor, max_dim=256):
     Returns float in [0, 1]. Lower = more prunable.
     Returns None if SVD fails or tensor is too small.
     """
-    if tensor.dim() != 2:
+    if tensor.dim() != 2 or not _is_analysable(tensor):
         return None
     m, n = tensor.shape
     if min(m, n) < 4:
         return None
-    t = tensor.float()
-    if m > max_dim:
-        t = t[torch.randperm(m)[:max_dim]]
-    if t.shape[1] > max_dim:
-        t = t[:, torch.randperm(t.shape[1])[:max_dim]]
     try:
+        t = tensor.float()
+        if m > max_dim:
+            t = t[torch.randperm(m, device=t.device)[:max_dim]]
+        if t.shape[1] > max_dim:
+            t = t[:, torch.randperm(t.shape[1], device=t.device)[:max_dim]]
+        # Non-finite weights make SVD output meaningless: an all-Inf matrix
+        # used to slip through as rank_utilization 0.0 ("prune 90%, low risk").
+        if not torch.isfinite(t).all():
+            return None
         sv = torch.linalg.svdvals(t)
+        if not torch.isfinite(sv).all():
+            return None
         sv_pos = sv[sv > 1e-10]
-        if len(sv_pos) < 2:
+        if len(sv_pos) == 0:
             return 0.0
         nuclear = sv_pos.sum().item()
         spectral = sv_pos[0].item()
         eff_rank = nuclear / spectral if spectral > 0 else 0.0
         min_dim = float(min(t.shape))
-        return eff_rank / min_dim if min_dim > 0 else 0.0
+        util = eff_rank / min_dim if min_dim > 0 else 0.0
+        if not math.isfinite(util):
+            return None
+        return min(max(util, 0.0), 1.0)
     except Exception:
         return None
 
@@ -56,28 +92,34 @@ def _sparsity(tensor, near_zero_threshold=1e-3):
 
     Returns float in [0, 1]. Higher = more sparse.
     """
-    if tensor.numel() == 0:
+    if tensor.numel() == 0 or not _is_analysable(tensor):
         return 0.0
     t = tensor.float()
     near_zero = (t.abs() < near_zero_threshold).float().mean().item()
-    return near_zero
+    return near_zero if math.isfinite(near_zero) else 0.0
 
 
 def _has_identical_rows(tensor, similarity_threshold=0.999, sample_size=200):
     """Return fraction of near-identical row pairs (upper triangle)."""
-    if tensor.dim() != 2 or tensor.shape[0] < 4:
+    if tensor.dim() != 2 or tensor.shape[0] < 4 or not _is_analysable(tensor):
         return 0.0
     n = min(tensor.shape[0], sample_size)
     sample = tensor[:n].float()
-    norms = sample.norm(dim=1, keepdim=True).clamp(min=1e-8)
+    row_norms = sample.norm(dim=1)
+    norms = row_norms.clamp(min=1e-8).unsqueeze(1)
     normed = sample / norms
     sims = normed @ normed.T
-    triu = torch.triu(torch.ones(n, n, dtype=torch.bool), diagonal=1)
+    triu = torch.triu(torch.ones(n, n, dtype=torch.bool, device=sample.device), diagonal=1)
     total_pairs = int(triu.sum().item())
     if total_pairs == 0:
         return 0.0
     dup_pairs = int((sims[triu] > similarity_threshold).sum().item())
-    return dup_pairs / total_pairs
+    # Zero rows are exactly identical to each other, but their cosine
+    # similarity is undefined (0/0 -> 0 after clamping above), so count
+    # zero-zero pairs explicitly.
+    zero_rows = int((row_norms == 0).sum().item())
+    dup_pairs += zero_rows * (zero_rows - 1) // 2
+    return min(dup_pairs / total_pairs, 1.0)
 
 
 def prune_suggestions(state_dict, min_size=100):
@@ -101,6 +143,8 @@ def prune_suggestions(state_dict, min_size=100):
         if not isinstance(tensor, torch.Tensor):
             continue
         if not tensor.is_floating_point():
+            continue
+        if not _is_analysable(tensor):
             continue
         if tensor.numel() < min_size:
             continue
@@ -181,8 +225,9 @@ def _estimate_size_reduction(state_dict, suggestions):
     for s in suggestions:
         name = s["tensor_name"]
         t = state_dict.get(name)
-        if isinstance(t, torch.Tensor):
-            removed += int(t.numel() * s["suggested_amount"])
+        amt = s["suggested_amount"]
+        if isinstance(t, torch.Tensor) and isinstance(amt, (int, float)) and math.isfinite(amt):
+            removed += int(t.numel() * amt)
     return total_params, removed
 
 
@@ -277,13 +322,15 @@ def main():
 
     from model_clinic._loader import load_state_dict
 
-    print(f"Loading: {args.model}")
+    status = sys.stderr if args.json else sys.stdout
+    print(f"Loading: {args.model}", file=status)
     state_dict, _meta = load_state_dict(args.model, hf=args.hf)
-    print(f"Loaded {len(state_dict)} tensors")
+    print(f"Loaded {len(state_dict)} tensors", file=status)
 
     suggestions = prune_suggestions(state_dict, min_size=args.min_size)
 
-    if args.json:
+    out = None
+    if args.json or args.export:
         total_params, removed = _estimate_size_reduction(state_dict, suggestions)
         out = {
             "model": args.model,
@@ -291,21 +338,15 @@ def main():
             "estimated_removed": removed,
             "suggestions": suggestions,
         }
-        print(json.dumps(out, indent=2, default=str))
+    if args.json:
+        print(json.dumps(_json_safe(out), indent=2, default=str, allow_nan=False))
     else:
         _print_suggestions(suggestions, state_dict, args.model)
 
     if args.export:
-        total_params, removed = _estimate_size_reduction(state_dict, suggestions)
-        out = {
-            "model": args.model,
-            "total_params": total_params,
-            "estimated_removed": removed,
-            "suggestions": suggestions,
-        }
         with open(args.export, "w") as fh:
-            json.dump(out, fh, indent=2, default=str)
-        print(f"Exported to {args.export}")
+            json.dump(_json_safe(out), fh, indent=2, default=str, allow_nan=False)
+        print(f"Exported to {args.export}", file=status)
 
 
 if __name__ == "__main__":

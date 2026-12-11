@@ -6,6 +6,7 @@ from pathlib import Path
 
 import torch
 import torch.nn as nn
+import pytest
 
 from model_clinic._types import Finding
 from model_clinic._repair.distill import (
@@ -347,6 +348,44 @@ class TestDistillRepair:
         for name, param in repaired.named_parameters():
             assert param.requires_grad, f"{name} has requires_grad=False"
 
+    def test_preserves_caller_freeze_state(self):
+        """A param the caller froze stays frozen after repair."""
+        model = self._make_dead_model()
+        model.layer0.weight.requires_grad = False
+        repaired = distill_repair(
+            model, dead_modules=["layer1"],
+            calibration_loader=self._make_calibration(5), num_steps=3)
+        assert not repaired.layer0.weight.requires_grad
+        assert repaired.layer1.weight.requires_grad
+
+    def test_failure_restores_freeze_state(self, monkeypatch):
+        """If training raises, requires_grad flags are restored, not mangled."""
+        model = self._make_dead_model()
+        model.layer0.weight.requires_grad = False
+
+        def boom(self, closure=None):
+            raise RuntimeError("optimizer exploded")
+
+        monkeypatch.setattr(torch.optim.AdamW, "step", boom)
+        with pytest.raises(RuntimeError, match="optimizer exploded"):
+            distill_repair(model, dead_modules=["layer1"],
+                           calibration_loader=self._make_calibration(3), num_steps=2)
+        assert not model.layer0.weight.requires_grad
+        assert model.layer1.weight.requires_grad
+
+    def test_nonfinite_loss_restores_reset_params(self):
+        """Diverging to a non-finite loss restores the reset weights, not NaNs."""
+        model = self._make_dead_model()
+        reports = []
+        distill_repair(
+            model, dead_modules=["layer1"],
+            calibration_loader=self._make_calibration(5),
+            num_steps=50, lr=1e6, report_out=reports)
+        for param in model.parameters():
+            assert torch.isfinite(param).all()
+        assert reports and not (reports[0].loss_end == reports[0].loss_start
+                                and reports[0].steps_run == 50)
+
     def test_non_dead_params_unchanged(self):
         """Parameters NOT in dead_modules should remain frozen during repair."""
         model = self._make_dead_model()
@@ -468,6 +507,40 @@ class TestCalibrationLoading:
             assert False, "Should have raised ValueError"
         except ValueError as e:
             assert "tokenizer" in str(e).lower()
+
+    def test_load_pt_negative_ids_raise(self, tmp_path):
+        pt_path = tmp_path / "calib.pt"
+        torch.save([torch.tensor([1, -2, 3])], str(pt_path))
+        with pytest.raises(ValueError, match="non-negative"):
+            load_calibration_data(str(pt_path))
+
+    def test_load_pt_skips_empty_samples(self, tmp_path):
+        pt_path = tmp_path / "calib.pt"
+        torch.save([torch.tensor([], dtype=torch.long), torch.tensor([7, 8])], str(pt_path))
+        result = load_calibration_data(str(pt_path))
+        assert len(result) == 1 and result[0].tolist() == [7, 8]
+
+    def test_load_jsonl_bad_line_reports_lineno(self, tmp_path):
+        jsonl_path = tmp_path / "calib.jsonl"
+        jsonl_path.write_text('{"text": "ok"}\nnot json\n', encoding="utf-8")
+
+        class FakeTokenizer:
+            def __call__(self, text, **kw):
+                return {"input_ids": torch.tensor([[1]])}
+
+        with pytest.raises(ValueError, match=":2:"):
+            load_calibration_data(str(jsonl_path), tokenizer=FakeTokenizer())
+
+    def test_load_jsonl_non_object_line_raises(self, tmp_path):
+        jsonl_path = tmp_path / "calib.jsonl"
+        jsonl_path.write_text('[1, 2, 3]\n', encoding="utf-8")
+
+        class FakeTokenizer:
+            def __call__(self, text, **kw):
+                return {"input_ids": torch.tensor([[1]])}
+
+        with pytest.raises(ValueError, match="expected a JSON object"):
+            load_calibration_data(str(jsonl_path), tokenizer=FakeTokenizer())
 
     def test_file_not_found(self):
         try:

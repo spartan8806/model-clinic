@@ -16,12 +16,109 @@ Usage:
     profile = auto_detect_profile(state_dict)
 """
 
+import copy
+import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Optional
 
 import torch
 
 from model_clinic._types import Finding
+from model_clinic._utils import require_model_weights
+
+
+def _coerce_str_list(value, field_name):
+    """Strictly coerce a profile list field (e.g. from a JSON profile file).
+
+    ``None`` becomes ``[]``; list/tuple/set/frozenset are copied to a list.
+    A bare string is rejected (it would silently explode into characters),
+    as are non-string items and other types.
+    """
+    if value is None:
+        return []
+    if isinstance(value, (str, bytes)) or not isinstance(
+        value, (list, tuple, set, frozenset)
+    ):
+        raise TypeError(
+            f"ArchProfile {field_name} must be a list of strings, "
+            f"got {type(value).__name__}"
+        )
+    items = list(value)
+    for item in items:
+        if not isinstance(item, str):
+            raise TypeError(
+                f"ArchProfile {field_name} must contain only strings, "
+                f"got {type(item).__name__}"
+            )
+    if isinstance(value, (set, frozenset)):
+        items.sort()
+    return items
+
+
+def _validate_baselines(value):
+    """Strictly validate/coerce a baselines dict at construction time."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise TypeError(
+            f"ArchProfile baselines must be a dict, got {type(value).__name__}"
+        )
+    validated = {}
+    for metric, rng in value.items():
+        if not isinstance(metric, str):
+            raise TypeError(
+                f"ArchProfile baseline metric names must be strings, "
+                f"got {type(metric).__name__}"
+            )
+        if rng is None:
+            validated[metric] = {}
+            continue
+        if not isinstance(rng, dict):
+            raise TypeError(
+                f"ArchProfile baseline for {metric!r} must be a dict with "
+                f"'min'/'max' bounds, got {type(rng).__name__}"
+            )
+        rng_copy = {}
+        for bound_name, bound in rng.items():
+            if bound_name in ("min", "max") and bound is not None:
+                if isinstance(bound, bool) or not isinstance(bound, (int, float)):
+                    raise TypeError(
+                        f"ArchProfile baseline {metric!r} bound {bound_name!r} "
+                        f"must be a number, got {type(bound).__name__}"
+                    )
+                if isinstance(bound, float) and math.isnan(bound):
+                    raise ValueError(
+                        f"ArchProfile baseline {metric!r} bound {bound_name!r} "
+                        "must not be NaN"
+                    )
+            rng_copy[bound_name] = bound
+        validated[metric] = rng_copy
+    return validated
+
+
+def _safe_str_list(value):
+    """Lenient list-of-strings view for runtime use (describe/diagnose).
+
+    Tolerates fields mutated after construction: ``None`` -> ``[]``, a bare
+    string -> single-item list, collections keep only their string items.
+    """
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [item for item in value if isinstance(item, str)]
+    return []
+
+
+def _valid_bound(value):
+    """Return a usable numeric baseline bound, or ``None`` if invalid/NaN."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and math.isnan(value):
+        return None
+    return value
 
 
 @dataclass
@@ -35,6 +132,29 @@ class ArchProfile:
     warnings: list = field(default_factory=list)          # things normal for this arch (suppress)
     notes: list = field(default_factory=list)             # additional context / reference info
 
+    def __post_init__(self):
+        # Fail fast on malformed profile definitions (e.g. decoded JSON)
+        # instead of crashing obscurely later in describe()/diagnose().
+        # Inputs are copied so later mutation of the caller's containers
+        # cannot alias into this profile.
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise ValueError(
+                f"ArchProfile name must be a non-empty string, got {self.name!r}"
+            )
+        self.name = self.name.strip()
+        if self.description is None:
+            self.description = ""
+        elif not isinstance(self.description, str):
+            raise TypeError(
+                f"ArchProfile description must be a string, "
+                f"got {type(self.description).__name__}"
+            )
+        self.key_layers = _coerce_str_list(self.key_layers, "key_layers")
+        self.detectors = _coerce_str_list(self.detectors, "detectors")
+        self.warnings = _coerce_str_list(self.warnings, "warnings")
+        self.notes = _coerce_str_list(self.notes, "notes")
+        self.baselines = _validate_baselines(self.baselines)
+
     def diagnose(self, state_dict, meta=None, verbose=False):
         """Run profile-specific diagnosis on a state dict.
 
@@ -46,10 +166,22 @@ class ArchProfile:
             post_detect_representation_drift, post_detect_model_aging, \
             _is_metadata_tensor
 
+        if state_dict is None:
+            state_dict = {}
+        if not isinstance(state_dict, Mapping):
+            raise TypeError(
+                f"state_dict must be a mapping of tensor names to tensors, "
+                f"got {type(state_dict).__name__}"
+            )
+        if state_dict:
+            require_model_weights(state_dict)
         context = {"meta": meta or {}}
-        context.setdefault("_all_tensor_names", set(state_dict.keys()))
+        context.setdefault(
+            "_all_tensor_names",
+            {n for n in state_dict.keys() if isinstance(n, str)},
+        )
 
-        allowed = set(self.detectors)
+        allowed = set(_safe_str_list(self.detectors))
         findings = []
 
         # Run per-tensor detectors that match our allowed set
@@ -67,6 +199,8 @@ class ArchProfile:
             if verbose:
                 print(f"  [{self.name}] Checking {condition}...")
             for name, tensor in state_dict.items():
+                if not isinstance(name, str):
+                    continue
                 if not isinstance(tensor, torch.Tensor):
                     continue
                 if _is_metadata_tensor(name, tensor):
@@ -90,31 +224,115 @@ class ArchProfile:
                 findings.extend(post_fn(context))
 
         # Filter out suppressed conditions (false positives for this arch)
-        suppressed = set(self.warnings)
+        suppressed = set(_safe_str_list(self.warnings))
         findings = [f for f in findings if f.condition not in suppressed]
 
         return findings
 
     def describe(self) -> str:
         """Return a human-readable description of this profile."""
+        key_layers = _safe_str_list(self.key_layers)
+        detectors = _safe_str_list(self.detectors)
+        warnings = _safe_str_list(self.warnings)
+        notes = _safe_str_list(self.notes)
         lines = [
             f"Architecture Profile: {self.name}",
             f"  {self.description}",
             "",
-            f"  Key layers: {', '.join(self.key_layers)}",
-            f"  Detectors ({len(self.detectors)}): {', '.join(self.detectors)}",
+            f"  Key layers: {', '.join(key_layers)}",
+            f"  Detectors ({len(detectors)}): {', '.join(detectors)}",
         ]
-        if self.warnings:
-            lines.append(f"  Suppressed (normal for {self.name}): {', '.join(self.warnings)}")
-        if self.notes:
+        if warnings:
+            lines.append(f"  Suppressed (normal for {self.name}): {', '.join(warnings)}")
+        if notes:
             lines.append("")
-            for note in self.notes:
+            for note in notes:
                 lines.append(f"  Note: {note}")
         return "\n".join(lines)
 
     def healthy_baselines(self) -> dict:
-        """Return expected healthy metric ranges for this architecture."""
-        return dict(self.baselines)
+        """Return expected healthy metric ranges for this architecture.
+
+        Returns a deep copy so callers mutating nested ranges cannot
+        corrupt this profile (or the shared registry entry).
+        """
+        if not isinstance(self.baselines, dict):
+            return {}
+        return copy.deepcopy(self.baselines)
+
+    def check_baselines(self, state_dict) -> list:
+        """Evaluate this profile's baselines against a state dict.
+
+        Returns one dict per *computable* baseline metric found in
+        ``self.baselines``: ``{metric, actual, min, max, within}``.
+        Computable metrics: ``per_element_norm`` (global RMS over all float
+        tensors), ``norm_weight_mean`` (mean of 1-D *norm* tensor values),
+        ``kurtosis`` (max excess kurtosis over tensors with >= 289 elements),
+        and ``dead_neuron_fraction`` (zero rows over 2-D rows). Baseline keys
+        outside that set are skipped here (they need runtime context this
+        static check does not have). Metrics that cannot be computed from
+        the given tensors are omitted rather than guessed. A missing or
+        non-mapping ``state_dict`` likewise yields ``[]``.
+        """
+        if not isinstance(state_dict, Mapping):
+            return []
+        if not isinstance(self.baselines, dict):
+            return []
+        tensors = [(n, t) for n, t in state_dict.items()
+                   if isinstance(t, torch.Tensor) and t.is_floating_point()]
+        if not tensors or not self.baselines:
+            return []
+        computed = {}
+        # per_element_norm: global RMS
+        total_sq = 0.0
+        total_n = 0
+        for _n, t in tensors:
+            flat = t.detach().float().reshape(-1)
+            finite = flat[torch.isfinite(flat)]
+            total_sq += float((finite * finite).sum().item())
+            total_n += int(finite.numel())
+        if total_n:
+            computed["per_element_norm"] = (total_sq / total_n) ** 0.5
+        # norm_weight_mean
+        norm_means = [float(t.detach().float().mean().item())
+                      for n, t in tensors if isinstance(n, str)
+                      and t.dim() == 1 and "norm" in n.lower() and t.numel()]
+        if norm_means:
+            computed["norm_weight_mean"] = sum(norm_means) / len(norm_means)
+        # kurtosis + dead rows in one pass
+        max_kurtosis = None
+        dead = 0
+        rows = 0
+        for _n, t in tensors:
+            flat = t.detach().float().reshape(-1)
+            finite = flat[torch.isfinite(flat)]
+            if finite.numel() >= 289:
+                std = finite.std()
+                if std.item() > 1e-12:
+                    kurt = float(((finite - finite.mean()) ** 4).mean().item() / std.item() ** 4) - 3.0
+                    max_kurtosis = kurt if max_kurtosis is None else max(max_kurtosis, kurt)
+            if t.dim() == 2:
+                rows += t.shape[0]
+                dead += int((t.detach().float().norm(dim=1) == 0).sum().item())
+        if max_kurtosis is not None:
+            computed["kurtosis"] = max_kurtosis
+        if rows:
+            computed["dead_neuron_fraction"] = dead / rows
+
+        results = []
+        for metric, rng in self.baselines.items():
+            if metric not in computed:
+                continue
+            if not isinstance(rng, Mapping):
+                # Malformed range (mutated after construction): omit the
+                # metric rather than crash or guess a bound.
+                continue
+            actual = computed[metric]
+            lo = _valid_bound(rng.get("min"))
+            hi = _valid_bound(rng.get("max"))
+            within = (lo is None or actual >= lo) and (hi is None or actual <= hi)
+            results.append({"metric": metric, "actual": actual, "min": lo, "max": hi, "within": within})
+        return results
 
 
 # ---- Profile Definitions -----------------------------------------------
@@ -233,18 +451,27 @@ def get_profile(name: str) -> ArchProfile:
     """Get a named architecture profile.
 
     Args:
-        name: One of "llm", "vit", "diffusion".
+        name: One of "llm", "vit", "diffusion". Matching is
+            case-insensitive and ignores surrounding whitespace.
 
     Returns:
-        ArchProfile for the requested architecture.
+        A copy of the ArchProfile for the requested architecture, so
+        caller-side mutation cannot corrupt the shared registry entry.
 
     Raises:
-        ValueError: If the profile name is not recognized.
+        ValueError: If the profile name is not recognized. This includes
+            empty/whitespace-only names, non-string values (``None``,
+            numbers, unhashable containers), and path-like strings such
+            as ``"../llm"`` — names are registry keys only and are never
+            interpreted as filesystem paths.
     """
-    if name not in _PROFILES:
-        available = ", ".join(sorted(_PROFILES.keys()))
+    available = ", ".join(sorted(_PROFILES.keys()))
+    if not isinstance(name, str):
         raise ValueError(f"Unknown profile: {name!r}. Available: {available}")
-    return _PROFILES[name]
+    profile = _PROFILES.get(name.strip().casefold())
+    if profile is None:
+        raise ValueError(f"Unknown profile: {name!r}. Available: {available}")
+    return copy.deepcopy(profile)
 
 
 def auto_detect_profile(state_dict) -> Optional[ArchProfile]:
@@ -256,10 +483,13 @@ def auto_detect_profile(state_dict) -> Optional[ArchProfile]:
     - Diffusion: time_embed, unet, conv_in, timestep
 
     Returns:
-        Matching ArchProfile, or None if no match.
+        Matching ArchProfile (a copy, as in :func:`get_profile`), or None
+        if no match — including when ``state_dict`` is None, not a
+        mapping, or has no string keys.
     """
-    names = set(state_dict.keys())
-    names_lower = {n.lower() for n in names}
+    if not isinstance(state_dict, Mapping):
+        return None
+    names_lower = {n.casefold() for n in state_dict.keys() if isinstance(n, str)}
     joined = " ".join(names_lower)
 
     # Score each profile by keyword matches
@@ -278,7 +508,7 @@ def auto_detect_profile(state_dict) -> Optional[ArchProfile]:
     # Return the highest-scoring profile if it matched at least 2 keywords
     best = max(scores, key=scores.get)
     if scores[best] >= 2:
-        return _PROFILES[best]
+        return get_profile(best)
 
     return None
 
